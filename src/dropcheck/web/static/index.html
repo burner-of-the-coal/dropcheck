@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>dropcheck Studio — Acoustic Forensics & Blind A/B Room</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <span class="name">dropcheck</span>
+      <span class="tag">Local Acoustic Forensics &amp; Blind A/B Studio</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="kb">1. Kick &amp; Bass Phase</button>
+      <button class="tab" data-tab="audit">2. Mix &amp; Release QC</button>
+      <button class="tab" data-tab="ab">3. Blind A/B Room</button>
+      <button class="tab" data-tab="grid">4. Tempo Grid</button>
+    </nav>
+    <div class="pill-local">100% LOCAL · ZERO UPLOAD</div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: KICK & BASS PHASE MICROSCOPE -->
+    <section id="tab-kb" class="panel active">
+      <form id="kb-form" class="card form-grid">
+        <div class="field">
+          <label>Kick Audio (upload or local path)</label>
+          <input type="file" name="kick_file" accept=".wav,.flac,.aif,.aiff,.mp3" />
+          <input type="text" name="kick_path" placeholder="/path/to/01_kick.wav (optional fast local path)" />
+        </div>
+        <div class="field">
+          <label>Bass Audio (upload or local path)</label>
+          <input type="file" name="bass_file" accept=".wav,.flac,.aif,.aiff,.mp3" />
+          <input type="text" name="bass_path" placeholder="/path/to/02_bass.wav (optional fast local path)" />
+        </div>
+        <div class="field-row">
+          <div class="field"><label>BPM</label><input type="number" step="0.01" name="bpm" value="142" required /></div>
+          <div class="field"><label>Key / Hz (auto if blank)</label><input type="text" name="key" placeholder="G1 or 49.0" /></div>
+          <div class="field"><label>Drop Bar (optional)</label><input type="number" name="drop_bar" placeholder="auto" /></div>
+          <div class="field"><label>Bars</label><input type="number" name="drop_bars" value="8" /></div>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn primary">Analyze Kick + Bass</button>
+          <span id="kb-status" class="status-msg"></span>
+        </div>
+      </form>
+
+      <div id="kb-results" class="hidden">
+        <div class="kpi-grid" id="kb-kpis"></div>
+        <div class="card">
+          <div class="card-head">
+            <h3>Zoomed Beat-Averaged Handoff Waveform</h3>
+            <div class="toggles">
+              <label class="chk cyan"><input type="checkbox" id="wf-kick" checked /> Kick</label>
+              <label class="chk purple"><input type="checkbox" id="wf-bass" checked /> Bass</label>
+              <label class="chk white"><input type="checkbox" id="wf-sum" checked /> Sum (K+B)</label>
+            </div>
+          </div>
+          <canvas id="kb-waveform" width="1100" height="280"></canvas>
+          <p class="hint">Dashed gold line marks the 1/16th beat kick-tail → bass handoff boundary. When in phase, Sum (white) cleanly reinforces Kick + Bass across the boundary.</p>
+        </div>
+        <div id="kb-multinote" class="card hidden"></div>
+        <div id="kb-rx" class="card"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MIX, STEM & RELEASE FORENSICS -->
+    <section id="tab-audit" class="panel">
+      <div class="two-col">
+        <form id="audit-form" class="card form-grid">
+          <h3>Full Mix &amp; Stem Audit</h3>
+          <div class="field">
+            <label>Stems (multi-select upload OR local folder path)</label>
+            <input type="file" name="stem_files" multiple accept=".wav,.flac,.aif,.aiff" />
+            <input type="text" name="stems_dir" placeholder="/path/to/stems_folder/" />
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label>Master WAV/FLAC</label>
+              <input type="file" name="master_file" accept=".wav,.flac,.aif,.aiff,.mp3" />
+              <input type="text" name="master_path" placeholder="/path/to/master.wav" />
+            </div>
+            <div class="field">
+              <label>Premaster (optional)</label>
+              <input type="file" name="premaster_file" accept=".wav,.flac,.aif,.aiff" />
+              <input type="text" name="premaster_path" placeholder="Uses stem sum if blank" />
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field"><label>BPM</label><input type="number" step="0.01" name="bpm" value="142" required /></div>
+            <div class="field"><label>Key (auto)</label><input type="text" name="key" placeholder="G1" /></div>
+            <div class="field"><label>Drop Bar</label><input type="number" name="drop_bar" placeholder="auto" /></div>
+            <div class="field"><label>Bars</label><input type="number" name="drop_bars" value="8" /></div>
+          </div>
+          <div class="field-row">
+            <div class="field"><label>Refs Folder (optional)</label><input type="text" name="refs_dir" placeholder="/path/to/refs/" /></div>
+            <div class="field">
+              <label>Profile</label>
+              <select name="profile">
+                <option value="club">Club WAV (-0.5 dBTP)</option>
+                <option value="distrokid">DistroKid / Streaming (-1.0 dBTP)</option>
+              </select>
+            </div>
+            <div class="field"><label>Limiter Gain dB (auto)</label><input type="number" step="0.01" name="limiter_gain" placeholder="auto" /></div>
+            <div class="field"><label>Ceiling dB</label><input type="number" step="0.05" name="limiter_ceiling" value="0.0" /></div>
+          </div>
+          <div class="field"><label>Bounce Label (for Diff history)</label><input type="text" name="label" placeholder="e.g. bounce_v14" /></div>
+          <div class="actions">
+            <button type="submit" class="btn primary">Run Full Mix Audit</button>
+            <span id="audit-status" class="status-msg"></span>
+          </div>
+        </form>
+
+        <form id="release-form" class="card form-grid">
+          <h3>DistroKid / Club Release QC</h3>
+          <p class="hint">Checks True Peak ceiling, digital clips, mono sub safety, clean 2s outro tail, and real <strong>AAC 256k + Opus 160k</strong> lossy transcode clipping.</p>
+          <div class="field">
+            <label>Final Master WAV/FLAC</label>
+            <input type="file" name="master_file" accept=".wav,.flac,.aif,.aiff" />
+            <input type="text" name="master_path" placeholder="/path/to/final_master.wav" />
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label>Release Target</label>
+              <select name="target">
+                <option value="distrokid">DistroKid / Streaming (-1.0 dBTP + AAC/Opus)</option>
+                <option value="club">Club / DJ WAV (-0.5 dBTP lossless)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Codec Round-Trip</label>
+              <select name="check_codecs">
+                <option value="true">Run AAC 256k + Opus 160k check</option>
+                <option value="false">Skip codec transcode check</option>
+              </select>
+            </div>
+          </div>
+          <div class="actions">
+            <button type="submit" class="btn secondary">Check Release Readiness</button>
+            <span id="release-status" class="status-msg"></span>
+          </div>
+          <div id="release-results" class="hidden"></div>
+        </form>
+      </div>
+
+      <div id="audit-results" class="hidden">
+        <div class="kpi-grid" id="audit-kpis"></div>
+        <div id="audit-rx" class="card"></div>
+        <div class="two-col">
+          <div id="audit-stems" class="card"></div>
+          <div class="card">
+            <h3>16-Band (~1/3-Oct) Reference Diff</h3>
+            <canvas id="audit-spec-canvas" width="540" height="240"></canvas>
+            <p id="audit-spec-note" class="hint"></p>
+          </div>
+        </div>
+        <div class="card">
+          <h3>5-Band × 16-Slot Beat Groove Heatmap (Kick 0..3 | Ktail+N1 4..7 | N2 8..11 | N3 12..15)</h3>
+          <canvas id="audit-groove-canvas" width="1100" height="220"></canvas>
+        </div>
+      </div>
+
+      <div id="diff-box" class="card hidden">
+        <div class="card-head">
+          <h3>Bounce Regression Diff (Session Snapshots)</h3>
+          <div class="diff-controls">
+            <select id="diff-old"></select>
+            <span>→</span>
+            <select id="diff-new"></select>
+            <button id="diff-run" class="btn secondary" type="button">Compare</button>
+          </div>
+        </div>
+        <div id="diff-results"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: BLIND A/B LISTENING ROOM -->
+    <section id="tab-ab" class="panel">
+      <form id="ab-form" class="card form-grid">
+        <h3>Create Shuffled Pure-Linear Blind A/B Session</h3>
+        <p class="hint">Slices active drops, matches loudness strictly pure-linearly (zero re-limiting bias), shuffles labels into A/B/C..., and hides every track name until you reveal.</p>
+        <div class="field">
+          <label>Tracks to Compare (upload 2+ files OR paste local file/folder paths, one per line)</label>
+          <input type="file" name="files" multiple accept=".wav,.flac,.aif,.aiff,.mp3" />
+          <textarea name="local_paths" rows="3" placeholder="/path/to/my_mix_v14.wav&#10;/path/to/refs_folder/"></textarea>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>BPM</label><input type="number" step="0.01" name="bpm" value="142" /></div>
+          <div class="field">
+            <label>Loudness Mode</label>
+            <select name="mode">
+              <option value="linear115">Pure Linear -11.5 LUFS (recommended A/B)</option>
+              <option value="drop7">Drop Check -7.0 LUFS (TP-guarded)</option>
+            </select>
+          </div>
+          <div class="field"><label>Bars</label><input type="number" name="clip_bars" value="8" /></div>
+          <div class="field"><label>Seed (optional)</label><input type="number" name="seed" placeholder="random" /></div>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn primary">Build Blind Listening Session</button>
+          <span id="ab-status" class="status-msg"></span>
+        </div>
+      </form>
+
+      <div id="ab-room" class="card hidden">
+        <div class="card-head">
+          <div>
+            <h3>Blind Listening Room <span id="ab-mode-badge" class="badge info"></span></h3>
+            <p class="hint">Keys <strong>1–9</strong> switch slots gaplessly at the exact same playback position · <strong>Space</strong> Play / Pause · Seamless loop ON</p>
+          </div>
+          <div class="transport">
+            <button id="ab-play" class="btn primary" type="button">▶ Play</button>
+            <button id="ab-stop" class="btn secondary" type="button">■ Stop</button>
+            <span id="ab-clock" class="mono">00:00.0</span>
+          </div>
+        </div>
+        <div class="progress-wrap"><div id="ab-progress" class="progress-bar"></div></div>
+        <div id="ab-slots" class="slot-grid"></div>
+        <div class="actions" style="margin-top:16px">
+          <button id="ab-reveal" class="btn warn" type="button">Reveal Spoiler Key &amp; Mine Acoustic DNA</button>
+        </div>
+      </div>
+
+      <div id="ab-revealed" class="card hidden"></div>
+    </section>
+
+    <!-- TAB 4: TEMPO GRID CALCULATOR -->
+    <section id="tab-grid" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h3>Tempo-Locked Pre-Delay, Delay Taps &amp; Reverb RT60 Calculator</h3>
+          <div class="diff-controls">
+            <label>BPM</label>
+            <input id="grid-bpm" type="number" step="0.1" value="142.0" style="width:100px" />
+            <button id="grid-go" class="btn primary" type="button">Calculate</button>
+          </div>
+        </div>
+        <div id="grid-table"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>dropcheck · Truth-tested physical metrology. Metrics catch defects—your ears judge music.</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -357,5 +357,56 @@ def ab_reveal(
     _emit_json(res, json_out)
 
 
+@app.command()
+def ui(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host (default localhost only)"),
+    port: int = typer.Option(8765, "--port", help="Bind port"),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Do not auto-open browser tab"),
+) -> None:
+    """Launch the 100% local dropcheck Studio UI & Blind A/B Listening Room in your browser."""
+    try:
+        import uvicorn
+        from dropcheck.web.app import create_app
+    except ImportError as exc:
+        console.print(
+            "[bold red]UI extras not installed.[/bold red] Run: [cyan]uv sync --extra ui[/cyan] "
+            "or [cyan]pip install 'dropcheck[ui]'[/cyan]"
+        )
+        raise typer.Exit(code=1) from exc
+
+    url = f"http://{host}:{port}"
+    console.print(Panel(
+        f"Starting local dropcheck Studio at [bold cyan]{url}[/bold cyan]\n"
+        f"[dim]100% local processing · Zero cloud uploads · Press Ctrl+C to stop[/dim]",
+        title="dropcheck Studio",
+    ))
+    if not no_browser:
+        import threading
+        import webbrowser
+
+        def _open() -> None:
+            import time
+            time.sleep(0.8)
+            webbrowser.open(url)
+
+        threading.Thread(target=_open, daemon=True).start()
+
+    uvicorn.run(create_app(), host=host, port=port, log_level="warning")
+
+
+@app.command()
+def mcp() -> None:
+    """Start the Verified MCP server (stdio) for Claude, Gemini, Cursor, or ableton-mcp workflows."""
+    try:
+        from dropcheck.mcp.server import run_stdio_server
+    except ImportError as exc:
+        console.print(
+            "[bold red]MCP extras not installed.[/bold red] Run: [cyan]uv sync --extra mcp[/cyan] "
+            "or [cyan]pip install 'dropcheck[mcp]'[/cyan]"
+        )
+        raise typer.Exit(code=1) from exc
+    run_stdio_server()
+
+
 if __name__ == "__main__":
     app()

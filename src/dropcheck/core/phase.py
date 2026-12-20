@@ -292,3 +292,62 @@ def analyze_kb_phase(
         per_note_phase_deg=per_note_summary,
         status=status,
     )
+
+
+def extract_handoff_waveform(
+    k_lr: np.ndarray,
+    b_lr: np.ndarray,
+    bpm: float,
+    sr: int = DEFAULT_SR,
+    handoff_frac: float = 0.25,
+    n_points: int = 360,
+) -> dict:
+    """Compute a beat-averaged zoomed mono waveform of Kick, Bass, and Sum across one full beat.
+
+    Returned arrays are normalized to the peak of `max(|k|, |b|, |k+b|)` and downsampled to
+    `n_points` for crisp PsyScope-style browser rendering around the `handoff_frac` boundary.
+    """
+    k_st = ensure_stereo(k_lr)
+    b_st = ensure_stereo(b_lr)
+    n = min(len(k_st), len(b_st))
+    km = to_mono(k_st[:n])
+    bm = to_mono(b_st[:n])
+
+    spb = 60.0 * sr / float(bpm)
+    spb_i = max(16, int(round(spb)))
+    k0 = detect_kick_beat_offset(k_st[:n], bpm=bpm, sr=sr)
+    n_beats = int((n - k0) // spb)
+
+    acc_k = np.zeros(spb_i, dtype=np.float64)
+    acc_b = np.zeros(spb_i, dtype=np.float64)
+    used = 0
+    for bi in range(n_beats):
+        s0 = k0 + int(round(bi * spb))
+        if s0 + spb_i <= n:
+            seg_k = km[s0:s0 + spb_i]
+            if float(np.max(np.abs(seg_k))) > 1e-4:
+                acc_k += seg_k
+                acc_b += bm[s0:s0 + spb_i]
+                used += 1
+    if used == 0:
+        span = min(n, spb_i)
+        acc_k[:span] = km[:span]
+        acc_b[:span] = bm[:span]
+        used = 1
+    acc_k /= used
+    acc_b /= used
+    acc_sum = acc_k + acc_b
+
+    scale = max(float(np.max(np.abs(acc_k))), float(np.max(np.abs(acc_b))), float(np.max(np.abs(acc_sum))), 1e-9)
+    idx = np.linspace(0, spb_i - 1, max(32, int(n_points)), dtype=int)
+    beat_ms = 60000.0 / float(bpm)
+    t_ms = (idx / float(sr)) * 1000.0
+    return {
+        "beat_ms": round(beat_ms, 2),
+        "boundary_ms": round(beat_ms * float(handoff_frac), 2),
+        "beats_averaged": used,
+        "t_ms": [round(float(v), 2) for v in t_ms],
+        "kick": [round(float(v / scale), 4) for v in acc_k[idx]],
+        "bass": [round(float(v / scale), 4) for v in acc_b[idx]],
+        "sum": [round(float(v / scale), 4) for v in acc_sum[idx]],
+    }

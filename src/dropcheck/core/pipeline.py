@@ -17,7 +17,7 @@ from dropcheck.core.beatgrid import (
 from dropcheck.core.groove import compare_to_references, measure_drop_telemetry
 from dropcheck.core.io import DEFAULT_SR, ebur128, load_audio
 from dropcheck.core.master_qc import detect_boundary_seams, measure_limiter_gr
-from dropcheck.core.phase import analyze_kb_phase
+from dropcheck.core.phase import analyze_kb_phase, extract_handoff_waveform
 from dropcheck.core.prescriptions import generate_prescriptions
 from dropcheck.core.stems import analyze_stems, classify_stem_role
 
@@ -40,6 +40,7 @@ def run_kb_check(
     drop_bars: int = 8,
     refs_dir: str | Path | None = None,
     track_per_beat_f0: bool = True,
+    include_waveform: bool = False,
     sr: int = DEFAULT_SR,
 ) -> dict:
     """Run focused Kick + Bass phase handoff, sub-stereo, groove, and optional reference check."""
@@ -86,6 +87,8 @@ def run_kb_check(
         "ref_comparison": ref_cmp,
         "ear_check_required": True,
     }
+    if include_waveform:
+        report["waveform"] = extract_handoff_waveform(k_lr, b_lr, bpm=bpm, sr=sr)
     report["prescriptions"] = generate_prescriptions(report)
     return report
 
