@@ -6,6 +6,8 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
+import re
 import shutil
 import tempfile
 import threading
@@ -16,7 +18,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -28,6 +30,7 @@ from dropcheck.core.diff import diff_audits
 from dropcheck.core.io import DEFAULT_SR, write_pcm24_wav
 from dropcheck.core.master_qc import check_release_readiness
 from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit, run_quick_master_check
+from dropcheck.core.workspace import WorkspaceStore, sanitize_json, snapshot_summary
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _MAX_PREVIEW_SESSIONS = 6
@@ -100,17 +103,34 @@ class RevealPayload(BaseModel):
     verdicts: dict[str, VerdictItem] = {}
 
 
-def _sanitize_json(obj: Any) -> Any:
-    """Recursively replace NaN/Inf/-Inf floats with None so Starlette JSONResponse never HTTP-500s."""
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_sanitize_json(v) for v in obj]
-    if isinstance(obj, tuple):
-        return [_sanitize_json(v) for v in obj]
-    return obj
+class IngestPayload(BaseModel):
+    master_path: Optional[str] = None
+    stems_dir: Optional[str] = None
+    premaster_path: Optional[str] = None
+    refs_dir: Optional[str] = None
+    label: Optional[str] = None
+    bpm: Optional[float] = None
+    key: Optional[str] = None
+    bass_style: str = "rolling_16th"
+    drop_bar: Optional[int] = None
+    drop_bars: int = 8
+    profile: str = "club"
+    limiter_gain: Optional[float] = None
+    limiter_ceiling: float = 0.0
+    source: str = "ingest"
+    async_job: bool = False
+
+
+class AutoAbPayload(BaseModel):
+    count: int = 3
+    snapshot_ids: Optional[list[str]] = None
+    mode: str = "linear115"
+    clip_bars: int = 8
+    seed: Optional[int] = None
+    async_job: bool = False
+
+
+_sanitize_json = sanitize_json
 
 
 def _save_upload_sync(upload: UploadFile, dst_dir: Path, fallback_name: str) -> Path:
@@ -161,31 +181,35 @@ def _parse_optional_int(raw: str | int | None) -> int | None:
         raise HTTPException(status_code=400, detail=f"Expected an integer (or blank for auto), got {raw!r}") from exc
 
 
-def _load_snapshots_disk(store_file: Path) -> dict[str, dict]:
-    if not store_file.exists():
-        return {}
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
     try:
-        raw = json.loads(store_file.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return raw
-    except Exception:
-        pass
-    return {}
-
-
-def _save_snapshots_disk(store_file: Path, snapshots: dict[str, dict]) -> None:
-    store_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = store_file.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(_sanitize_json(snapshots), indent=2) + "\n", encoding="utf-8")
-    tmp.replace(store_file)
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _cleanup_orphaned_temp_dirs(work_root: Path) -> None:
-    """Remove leftover ephemeral upload/preview/AB temp folders from previous server runs."""
+    """Remove leftover ephemeral temp folders from dead server PIDs (and legacy v0.4.0 orphans)."""
     if not work_root.exists():
         return
+    my_pid = os.getpid()
     for child in work_root.iterdir():
-        if child.is_dir() and child.name.startswith(_EPHEMERAL_PREFIXES):
+        if not child.is_dir():
+            continue
+        if child.name.startswith("tmp_"):
+            suffix = child.name[4:]
+            if suffix.isdigit():
+                pid = int(suffix)
+                if pid != my_pid and not _pid_is_alive(pid):
+                    shutil.rmtree(child, ignore_errors=True)
+        elif child.name.startswith(_EPHEMERAL_PREFIXES):
             shutil.rmtree(child, ignore_errors=True)
 
 
@@ -253,14 +277,44 @@ def create_app(
     work_root = Path(workspace_dir) if workspace_dir else Path(tempfile.mkdtemp(prefix="dropcheck_ui_"))
     work_root.mkdir(parents=True, exist_ok=True)
     _cleanup_orphaned_temp_dirs(work_root)
+    temp_root = work_root / f"tmp_{os.getpid()}"
+    temp_root.mkdir(parents=True, exist_ok=True)
 
-    snap_file = work_root / "snapshots.json"
+    workspace = WorkspaceStore(work_root)
     state_lock = threading.Lock()
-    snapshots: dict[str, dict] = _load_snapshots_disk(snap_file)
     ab_sessions: dict[str, Path] = {}
     ab_session_order: list[str] = []
     kb_previews: dict[str, Path] = {}
     kb_preview_order: list[str] = []
+
+    sse_lock = threading.Lock()
+    sse_seq = 0
+    sse_subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+    def _notify_workspace_change() -> None:
+        nonlocal sse_seq
+        with sse_lock:
+            sse_seq += 1
+            subs = list(sse_subscribers)
+        for loop, ev in subs:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def _workspace_event_payload(event_name: str, rev: tuple[int, int]) -> dict:
+        snaps = workspace.list_snapshots()
+        summaries = [snapshot_summary(e) for e in snaps]
+        ab_eligible_count = sum(1 for s in summaries if s["ab_eligible"])
+        latest_entry = snaps[-1] if snaps else None
+        return _sanitize_json({
+            "event": event_name,
+            "revision": f"{rev[0]}:{rev[1]}",
+            "snapshots_count": len(summaries),
+            "ab_eligible_count": ab_eligible_count,
+            "latest_snapshot": summaries[-1] if summaries else None,
+            "latest_diff": latest_entry.get("diff_vs_prev") if latest_entry else None,
+        })
 
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="dropcheck_dsp")
     jobs: dict[str, dict] = {}
@@ -367,6 +421,7 @@ def create_app(
 
     app.state._start_job = _start_job
     app.state._jobs = jobs
+    app.state._workspace = workspace
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -380,9 +435,57 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict:
-        with state_lock:
-            n_snaps = len(snapshots)
-        return {"status": "ok", "version": __version__, "snapshots_count": n_snaps}
+        return {"status": "ok", "version": __version__, "snapshots_count": workspace.count()}
+
+    @app.get("/api/events")
+    async def api_events(once: bool = False) -> StreamingResponse:
+        """Lightweight SSE stream notifying Studio tabs of new CLI/watch/ingest bounces live."""
+        async def _stream():
+            rev = await asyncio.to_thread(workspace.revision)
+            initial = await asyncio.to_thread(_workspace_event_payload, "ready", rev)
+            yield f"event: ready\ndata: {json.dumps(initial)}\n\n"
+            if once:
+                return
+
+            loop = asyncio.get_running_loop()
+            wake_ev = asyncio.Event()
+            sub = (loop, wake_ev)
+            with sse_lock:
+                sse_subscribers.add(sub)
+                last_seq = sse_seq
+            last_rev = rev
+            last_keepalive = time.monotonic()
+            try:
+                while True:
+                    try:
+                        await asyncio.wait_for(wake_ev.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    wake_ev.clear()
+
+                    cur_rev = await asyncio.to_thread(workspace.revision)
+                    with sse_lock:
+                        cur_seq = sse_seq
+                    if cur_rev != last_rev or cur_seq != last_seq:
+                        last_rev = cur_rev
+                        last_seq = cur_seq
+                        payload = await asyncio.to_thread(_workspace_event_payload, "workspace", cur_rev)
+                        yield f"event: workspace\ndata: {json.dumps(payload)}\n\n"
+                        last_keepalive = time.monotonic()
+                    elif (time.monotonic() - last_keepalive) >= 15.0:
+                        yield ": keepalive\n\n"
+                        last_keepalive = time.monotonic()
+            except asyncio.CancelledError:
+                return
+            finally:
+                with sse_lock:
+                    sse_subscribers.discard(sub)
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/api/jobs/{job_id}")
     def api_job_status(job_id: str) -> dict:
@@ -444,7 +547,7 @@ def create_app(
         master_file: Optional[UploadFile] = File(None),
         ref_files: list[UploadFile] = File(default=[]),
     ) -> dict:
-        req_dir = work_root / f"quick_{uuid.uuid4().hex[:8]}"
+        req_dir = temp_root / f"quick_{uuid.uuid4().hex[:8]}"
         req_dir.mkdir(parents=True, exist_ok=True)
         try:
             def _stage_files():
@@ -506,7 +609,7 @@ def create_app(
         kick_file: Optional[UploadFile] = File(None),
         bass_file: Optional[UploadFile] = File(None),
     ) -> dict:
-        req_dir = work_root / f"kb_{uuid.uuid4().hex[:8]}"
+        req_dir = temp_root / f"kb_{uuid.uuid4().hex[:8]}"
         req_dir.mkdir(parents=True, exist_ok=True)
         try:
             def _stage_files():
@@ -537,7 +640,7 @@ def create_app(
                     bufs = rep.pop("_preview_buffers", None)
                     if isinstance(bufs, dict) and bufs:
                         pid = f"kbp_{uuid.uuid4().hex[:8]}"
-                        pdir = work_root / pid
+                        pdir = temp_root / pid
                         pdir.mkdir(parents=True, exist_ok=True)
                         track_urls: dict[str, str] = {}
                         for name, arr in bufs.items():
@@ -606,11 +709,12 @@ def create_app(
         master_file: Optional[UploadFile] = File(None),
         premaster_file: Optional[UploadFile] = File(None),
     ) -> dict:
-        req_dir = work_root / f"audit_{uuid.uuid4().hex[:8]}"
+        req_dir = temp_root / f"audit_{uuid.uuid4().hex[:8]}"
         req_dir.mkdir(parents=True, exist_ok=True)
         try:
             def _stage_files():
                 sd = _resolve_optional_path(stems_dir)
+                uploaded_stems = False
                 if stem_files:
                     up_stems = req_dir / "stems"
                     up_stems.mkdir(parents=True, exist_ok=True)
@@ -621,7 +725,9 @@ def create_app(
                             saved_any = True
                     if saved_any:
                         sd = up_stems
-                mp = _save_upload_sync(master_file, req_dir, "master.wav") if master_file and master_file.filename else _resolve_optional_path(master_path)
+                        uploaded_stems = True
+                uploaded_master = bool(master_file and master_file.filename)
+                mp = _save_upload_sync(master_file, req_dir, "master.wav") if uploaded_master else _resolve_optional_path(master_path)
                 pp = _save_upload_sync(premaster_file, req_dir, "premaster.wav") if premaster_file and premaster_file.filename else _resolve_optional_path(premaster_path)
                 rd = _resolve_optional_path(refs_dir)
                 rps: list[Path] = []
@@ -633,9 +739,11 @@ def create_app(
                             rps.append(_save_upload_sync(uf, up_refs, "ref.wav"))
                 if not sd and not mp:
                     raise HTTPException(status_code=400, detail="Provide at least stems (files/folder) or a master file.")
-                return sd, mp, pp, rd, rps
+                persist_master = None if uploaded_master else mp
+                persist_stems = None if uploaded_stems else sd
+                return sd, mp, pp, rd, rps, persist_master, persist_stems
 
-            s_dir, m_p, pre_p, r_dir, r_paths = await asyncio.to_thread(_stage_files)
+            s_dir, m_p, pre_p, r_dir, r_paths, persist_master, persist_stems = await asyncio.to_thread(_stage_files)
 
             role_overrides: dict[str, str] | None = None
             if stem_roles and stem_roles.strip():
@@ -663,18 +771,21 @@ def create_app(
                         profile=profile, limiter_gain_db=lg_val, limiter_ceiling_db=limiter_ceiling,
                         progress_cb=progress_cb,
                     )
-                    with state_lock:
-                        snap_id = f"snap_{len(snapshots) + 1:02d}_{uuid.uuid4().hex[:4]}"
-                        snap_label = (label or "").strip() or (m_p.stem if m_p else (s_dir.name if s_dir else snap_id))
-                        snapshots[snap_id] = {
-                            "id": snap_id,
-                            "label": snap_label,
-                            "created_at": round(time.time(), 1),
-                            "report": _sanitize_json(rep),
-                        }
-                        _save_snapshots_disk(snap_file, snapshots)
-                    rep["snapshot_id"] = snap_id
-                    rep["snapshot_label"] = snap_label
+                    inferred = (label or "").strip() or (m_p.stem if m_p else (s_dir.name if s_dir else ""))
+                    entry = workspace.append_snapshot(
+                        rep,
+                        label=inferred or None,
+                        source="ui",
+                        master_path=persist_master,
+                        stems_dir=persist_stems,
+                        auto_diff=True,
+                    )
+                    _notify_workspace_change()
+                    rep["snapshot_id"] = entry["id"]
+                    rep["snapshot_label"] = entry["label"]
+                    if entry.get("diff_vs_prev") is not None:
+                        rep["prev_label"] = entry.get("prev_label")
+                        rep["diff_vs_prev"] = entry["diff_vs_prev"]
                     return rep
                 finally:
                     shutil.rmtree(req_dir, ignore_errors=True)
@@ -689,53 +800,101 @@ def create_app(
             shutil.rmtree(req_dir, ignore_errors=True)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/ingest")
+    async def api_ingest(payload: IngestPayload) -> dict:
+        """Strictly black-box localhost ingest endpoint for external DAW render hooks, scripts, or `dropcheck watch`."""
+        m_p = _resolve_optional_path(payload.master_path)
+        s_dir = _resolve_optional_path(payload.stems_dir)
+        pre_p = _resolve_optional_path(payload.premaster_path)
+        r_dir = _resolve_optional_path(payload.refs_dir)
+        if not m_p and not s_dir:
+            raise HTTPException(status_code=400, detail="Provide at least master_path or stems_dir.")
+        if m_p is not None and not m_p.is_file():
+            raise HTTPException(status_code=400, detail=f"master_path is not a file: {m_p}")
+        if s_dir is not None and not s_dir.is_dir():
+            raise HTTPException(status_code=400, detail=f"stems_dir is not a directory: {s_dir}")
+
+        def _work(
+            progress_cb: Optional[Callable[[int, str], None]] = None,
+            _partial_cb: Optional[Callable[[dict], None]] = None,
+        ) -> dict:
+            rep = run_mix_audit(
+                bpm=payload.bpm,
+                stems_dir=s_dir,
+                master_path=m_p,
+                premaster_path=pre_p,
+                bass_style=payload.bass_style,
+                key=(payload.key or "").strip() or None,
+                drop_bar=payload.drop_bar,
+                drop_bars=payload.drop_bars,
+                refs_dir=r_dir,
+                profile=payload.profile,
+                limiter_gain_db=payload.limiter_gain,
+                limiter_ceiling_db=payload.limiter_ceiling,
+                progress_cb=progress_cb,
+            )
+            entry = workspace.append_snapshot(
+                rep,
+                label=payload.label,
+                source=(payload.source or "ingest").strip() or "ingest",
+                master_path=m_p,
+                stems_dir=s_dir,
+                auto_diff=True,
+            )
+            _notify_workspace_change()
+            return {
+                "snapshot_id": entry["id"],
+                "snapshot_label": entry["label"],
+                "prev_snapshot_id": entry.get("prev_snapshot_id"),
+                "prev_label": entry.get("prev_label"),
+                "diff_vs_prev": entry.get("diff_vs_prev"),
+                "summary": snapshot_summary(entry),
+                "report": entry["report"],
+            }
+
+        if payload.async_job:
+            lbl = payload.label or (m_p.stem if m_p else (s_dir.name if s_dir else "bounce"))
+            return _start_job(_work, initial_stage=f"Ingesting {lbl}...")
+        try:
+            return _sanitize_json(await asyncio.to_thread(_work, None, None))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/snapshots")
     def api_snapshots() -> list[dict]:
-        with state_lock:
-            return [
-                {
-                    "id": s["id"],
-                    "label": s["label"],
-                    "created_at": s["created_at"],
-                    "bpm": s["report"].get("bpm"),
-                    "lufs": (s["report"].get("master_ebur128") or {}).get("lufs"),
-                    "true_peak_db": (s["report"].get("master_ebur128") or {}).get("true_peak_db"),
-                    "handoff_deg": (s["report"].get("phase") or {}).get("handoff_phase_deg"),
-                    "peak_gr_db": (s["report"].get("limiter_gr") or {}).get("peak_gr_db"),
-                }
-                for s in snapshots.values()
-            ]
+        return _sanitize_json(workspace.list_summaries())
 
     @app.get("/api/snapshots/{snap_id}")
     def api_get_snapshot(snap_id: str) -> dict:
-        with state_lock:
-            s = snapshots.get(snap_id)
-            if not s:
-                raise HTTPException(status_code=404, detail=f"Snapshot not found: {snap_id}")
-            return _sanitize_json(s)
+        s = workspace.get_snapshot(snap_id)
+        if not s:
+            raise HTTPException(status_code=404, detail=f"Snapshot not found: {snap_id}")
+        return _sanitize_json(s)
 
     @app.delete("/api/snapshots/{snap_id}")
     def api_delete_snapshot(snap_id: str) -> dict:
-        with state_lock:
-            if snap_id not in snapshots:
-                raise HTTPException(status_code=404, detail=f"Snapshot not found: {snap_id}")
-            del snapshots[snap_id]
-            _save_snapshots_disk(snap_file, snapshots)
-            return {"deleted": snap_id, "remaining": len(snapshots)}
+        deleted, remaining = workspace.delete_snapshot(snap_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Snapshot not found: {snap_id}")
+        _notify_workspace_change()
+        return {"deleted": snap_id, "remaining": remaining}
 
     @app.post("/api/diff")
     def api_diff(payload: DiffPayload) -> dict:
-        with state_lock:
-            old_rep = payload.old_report
-            new_rep = payload.new_report
-            if payload.old_id:
-                if payload.old_id not in snapshots:
-                    raise HTTPException(status_code=404, detail=f"Snapshot not found: {payload.old_id}")
-                old_rep = snapshots[payload.old_id]["report"]
-            if payload.new_id:
-                if payload.new_id not in snapshots:
-                    raise HTTPException(status_code=404, detail=f"Snapshot not found: {payload.new_id}")
-                new_rep = snapshots[payload.new_id]["report"]
+        old_rep = payload.old_report
+        new_rep = payload.new_report
+        if payload.old_id:
+            s_old = workspace.get_snapshot(payload.old_id)
+            if not s_old:
+                raise HTTPException(status_code=404, detail=f"Snapshot not found: {payload.old_id}")
+            old_rep = s_old["report"]
+        if payload.new_id:
+            s_new = workspace.get_snapshot(payload.new_id)
+            if not s_new:
+                raise HTTPException(status_code=404, detail=f"Snapshot not found: {payload.new_id}")
+            new_rep = s_new["report"]
         if not old_rep or not new_rep:
             raise HTTPException(status_code=400, detail="Provide two snapshot IDs or two audit reports.")
         return _sanitize_json(diff_audits(old_rep, new_rep))
@@ -747,7 +906,7 @@ def create_app(
         master_path: Optional[str] = Form(None),
         master_file: Optional[UploadFile] = File(None),
     ) -> dict:
-        req_dir = work_root / f"rel_{uuid.uuid4().hex[:8]}"
+        req_dir = temp_root / f"rel_{uuid.uuid4().hex[:8]}"
         req_dir.mkdir(parents=True, exist_ok=True)
         try:
             def _work() -> dict:
@@ -778,7 +937,7 @@ def create_app(
         files: list[UploadFile] = File(default=[]),
     ) -> dict:
         sid = f"ab_{uuid.uuid4().hex[:8]}"
-        sess_dir = work_root / sid
+        sess_dir = temp_root / sid
         up_dir = sess_dir / "_uploads"
         up_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -862,6 +1021,101 @@ def create_app(
             shutil.rmtree(sess_dir, ignore_errors=True)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/ab/from-snapshots")
+    async def api_ab_from_snapshots(payload: AutoAbPayload) -> dict:
+        """Auto-Blind-A/B Queue: load the latest 2-4 ingested bounces into an anonymous Blind A/B deck (ZERO spoilers)."""
+        if payload.mode not in ("linear115", "drop7"):
+            raise HTTPException(status_code=400, detail=f"mode must be 'linear115' or 'drop7', got {payload.mode!r}")
+        if not (1 <= payload.clip_bars <= 32):
+            raise HTTPException(status_code=400, detail="clip_bars must be between 1 and 32.")
+        if payload.snapshot_ids is not None:
+            if not (2 <= len(payload.snapshot_ids) <= 12):
+                raise HTTPException(status_code=400, detail="Provide between 2 and 12 snapshot_ids.")
+        elif not (2 <= payload.count <= 4):
+            raise HTTPException(status_code=400, detail="count must be between 2 and 4.")
+        try:
+            selected = workspace.latest_ab_eligible_snapshots(
+                count=payload.count,
+                snapshot_ids=payload.snapshot_ids,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if len(selected) < 2:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Need at least 2 ingested bounces with audio files still on disk to build a Blind A/B queue "
+                    f"(found {len(selected)}). Run `dropcheck watch <folder>` or `dropcheck audit --save-workspace`."
+                ),
+            )
+
+        sid = f"ab_{uuid.uuid4().hex[:8]}"
+        sess_dir = temp_root / sid
+        tracks: list[tuple[str, Path, float | None]] = []
+        for s in selected:
+            rep = s.get("report") or {}
+            snap_bpm = rep.get("bpm") if rep.get("bpm_confident", True) else None
+            tracks.append((str(s["label"]), Path(s["master_path"]), float(snap_bpm) if snap_bpm else None))
+
+        def _work(
+            progress_cb: Optional[Callable[[int, str], None]] = None,
+            _partial_cb: Optional[Callable[[dict], None]] = None,
+        ) -> dict:
+            try:
+                out_dir = sess_dir / "pack"
+                create_blind_session(
+                    tracks,
+                    out_dir=out_dir,
+                    mode=payload.mode,
+                    clip_bars=payload.clip_bars,
+                    seed=payload.seed,
+                    write_scan_wav=False,
+                    progress_cb=progress_cb,
+                )
+                with state_lock:
+                    ab_sessions[sid] = out_dir
+                    ab_session_order.append(sid)
+                    while len(ab_session_order) > _MAX_AB_SESSIONS:
+                        old_sid = ab_session_order.pop(0)
+                        old_dir = ab_sessions.pop(old_sid, None)
+                        if old_dir:
+                            shutil.rmtree(old_dir.parent, ignore_errors=True)
+
+                spoiler = json.loads((out_dir / ".spoiler_key.json").read_text())
+                anon_slots = [
+                    {
+                        "slot": e["slot"],
+                        "dur_s": e["dur_s"],
+                        "peak_dbfs": e["peak_dbfs"],
+                        "audio_url": f"/api/ab/{sid}/audio/{e['slot']}",
+                    }
+                    for e in spoiler["entries"]
+                ]
+                return {
+                    "session_id": sid,
+                    "mode": spoiler["mode"],
+                    "target_lufs": spoiler["target_lufs"],
+                    "headroom_trim_db": spoiler.get("headroom_trim_db", 0.0),
+                    "clip_bars": spoiler["clip_bars"],
+                    "n_queued": len(anon_slots),
+                    "slots": anon_slots,
+                }
+            except Exception:
+                shutil.rmtree(sess_dir, ignore_errors=True)
+                raise
+
+        if payload.async_job:
+            return _start_job(_work, initial_stage=f"Queueing {len(tracks)} anonymous bounces for Blind A/B...")
+        try:
+            return _sanitize_json(await asyncio.to_thread(_work, None, None))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/ab/{session_id}/audio/{slot}")
     def api_ab_audio(session_id: str, slot: str) -> FileResponse:
         with state_lock:
@@ -869,7 +1123,9 @@ def create_app(
         if not out_dir or not out_dir.exists():
             raise HTTPException(status_code=404, detail="Blind session not found")
         code = slot.strip().upper()
-        matches = list(out_dir.glob(f"*_{code}.wav"))
+        if not re.fullmatch(r"[A-Z]{1,2}", code):
+            raise HTTPException(status_code=400, detail=f"Invalid slot code: {slot}")
+        matches = [p for p in out_dir.iterdir() if p.is_file() and p.name.endswith(f"_{code}.wav")]
         if not matches:
             raise HTTPException(status_code=404, detail=f"Slot {code} not found")
         return FileResponse(str(matches[0]), media_type="audio/wav", filename=f"blind_{code}.wav")

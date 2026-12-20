@@ -76,13 +76,22 @@ def _build_fixture_pack(tmp_path: Path) -> dict[str, Path]:
 def test_web_studio_endpoints_end_to_end(tmp_path):
     fx = _build_fixture_pack(tmp_path)
     ws_dir = tmp_path / "ws"
-    # Plant an orphaned temp folder to verify startup cleanup removes it
+    # Plant a legacy orphan and a dead-PID orphan, plus a live current-PID temp dir
     orphan = ws_dir / "ab_orphaned99"
     orphan.mkdir(parents=True)
     (orphan / "stale.txt").write_text("stale")
+    dead_pid_dir = ws_dir / "tmp_99999999"
+    dead_pid_dir.mkdir(parents=True)
+    (dead_pid_dir / "stale.txt").write_text("dead")
+    live_pid_dir = ws_dir / f"tmp_{os.getpid()}"
+    live_pid_dir.mkdir(parents=True)
+    keep_marker = live_pid_dir / "active.txt"
+    keep_marker.write_text("keep")
 
     app = create_app(workspace_dir=ws_dir)
     assert not orphan.exists()
+    assert not dead_pid_dir.exists()
+    assert keep_marker.exists()
     client = TestClient(app, base_url="http://127.0.0.1:8765")
 
     # 1. Index & health & grid

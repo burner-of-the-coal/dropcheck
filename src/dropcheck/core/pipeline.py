@@ -45,11 +45,16 @@ def _step(cb: ProgressCb | None, pct: int, msg: str) -> None:
         cb(pct, msg)
 
 
-def _list_audio_files(folder: Path) -> list[Path]:
-    return sorted(
-        p for p in folder.iterdir()
-        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in AUDIO_EXTS
-    )
+def _list_audio_files(folder: Path, exclude_paths: set[Path] | None = None) -> list[Path]:
+    excl = {p.resolve() for p in (exclude_paths or set())}
+    out: list[Path] = []
+    for p in sorted(folder.iterdir()):
+        if not (p.is_file() and not p.name.startswith(".") and p.suffix.lower() in AUDIO_EXTS):
+            continue
+        if excl and p.resolve() in excl:
+            continue
+        out.append(p)
+    return out
 
 
 def _summarize_tonal_zones(spec16: dict[str, float]) -> list[dict]:
@@ -388,10 +393,16 @@ def run_mix_audit(
             bpm_conf = est_conf
             bpm_detected = True
 
+    exclude_stems: set[Path] = set()
+    if master_path is not None:
+        exclude_stems.add(Path(master_path))
+    if premaster_path is not None:
+        exclude_stems.add(Path(premaster_path))
+
     stems_map: dict[str, np.ndarray] = {}
     if bpm is None and stems_dir is not None:
         sdir = Path(stems_dir)
-        files = _list_audio_files(sdir)
+        files = _list_audio_files(sdir, exclude_paths=exclude_stems)
         if not files:
             raise FileNotFoundError(f"No audio stems found in {sdir}")
         _step(progress_cb, 22, "Detecting tempo from kick/stems...")
@@ -448,7 +459,7 @@ def run_mix_audit(
 
     if stems_dir is not None and not stems_map:
         sdir = Path(stems_dir)
-        files = _list_audio_files(sdir)
+        files = _list_audio_files(sdir, exclude_paths=exclude_stems)
         if not files:
             raise FileNotFoundError(f"No audio stems found in {sdir}")
         for idx_f, fp in enumerate(files):

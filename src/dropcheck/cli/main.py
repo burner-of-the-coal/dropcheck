@@ -18,6 +18,8 @@ from dropcheck.core.blind_ab import create_blind_session, reveal_blind_session
 from dropcheck.core.diff import diff_audits
 from dropcheck.core.master_qc import check_release_readiness
 from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit
+from dropcheck.core.watcher import watch_folder
+from dropcheck.core.workspace import DEFAULT_WORKSPACE_DIR, WorkspaceStore
 
 app = typer.Typer(
     name="dropcheck",
@@ -76,6 +78,27 @@ def _render_phase(ph: dict) -> None:
         )
         lines.append(f"Multi-note breakdown: {notes_str}")
     console.print(Panel("\n".join(lines), title="Kick + Bass Phase Microscope"))
+
+
+def _render_diff_table(res: dict, title: str | None = None) -> None:
+    hdr = title or f"Bounce Regression Diff (Improved: {res['n_improved']}, Regressed: {res['n_regressed']})"
+    tbl = Table(title=hdr)
+    tbl.add_column("Metric")
+    tbl.add_column("Old", justify="right")
+    tbl.add_column("New", justify="right")
+    tbl.add_column("Delta", justify="right")
+    tbl.add_column("Status")
+    c_map = {"IMPROVED": "bold green", "REGRESSED": "bold red", "CHANGED": "cyan", "UNCHANGED": "dim"}
+    for row in res.get("changes", []):
+        c = c_map.get(row["status"], "white")
+        tbl.add_row(
+            row["metric"],
+            f"{row['old']} {row['unit']}",
+            f"{row['new']} {row['unit']}",
+            f"{row['delta']:+.3f}",
+            f"[{c}]{row['status']}[/{c}]",
+        )
+    console.print(tbl)
 
 
 @app.command()
@@ -155,6 +178,9 @@ def audit(
     profile: str = typer.Option("club", "--profile", help="True Peak engineering guideline: 'club' (-0.5 dBTP) or 'distrokid' (-1.0 dBTP streaming)"),
     limiter_gain: Optional[float] = typer.Option(None, "--limiter-gain", help="Exact limiter input gain (dB) if known; auto-estimated if omitted"),
     limiter_ceiling: float = typer.Option(0.0, "--limiter-ceiling", help="Limiter output ceiling (dB), e.g. -0.5"),
+    save_workspace: bool = typer.Option(False, "--save-workspace", help="Atomically save snapshot + auto-diff to dropcheck Studio workspace"),
+    label: Optional[str] = typer.Option(None, "--label", help="Bounce label when saving to workspace (defaults to master/folder name)"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", help="Override Studio workspace directory (default: ~/.dropcheck/studio_workspace)"),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Write full JSON report to path (or '-' for stdout)"),
 ) -> None:
     """Run full mix forensics: phase handoff, per-stem sub-leak, peak blame, limiter GR, refs & seams."""
@@ -163,6 +189,23 @@ def audit(
         kick_name=kick_name, bass_name=bass_name, key=key, drop_bar=drop_bar, drop_bars=drop_bars,
         refs_dir=refs, profile=profile, limiter_gain_db=limiter_gain, limiter_ceiling_db=limiter_ceiling,
     )
+    saved_entry: dict | None = None
+    if save_workspace:
+        store = WorkspaceStore(workspace)
+        saved_entry = store.append_snapshot(
+            report,
+            label=label,
+            source="cli",
+            master_path=master,
+            stems_dir=stems,
+            auto_diff=True,
+        )
+        report["snapshot_id"] = saved_entry["id"]
+        report["snapshot_label"] = saved_entry["label"]
+        if saved_entry.get("diff_vs_prev") is not None:
+            report["prev_label"] = saved_entry.get("prev_label")
+            report["diff_vs_prev"] = saved_entry["diff_vs_prev"]
+
     if str(json_out) == "-":
         _emit_json(report, json_out)
         return
@@ -225,7 +268,106 @@ def audit(
         console.print(tbl)
 
     _render_prescriptions(report["prescriptions"])
+    if saved_entry is not None:
+        ws_path = (workspace.expanduser() if workspace else DEFAULT_WORKSPACE_DIR)
+        console.print(
+            f"[bold green]Saved workspace snapshot:[/bold green] {saved_entry['label']} "
+            f"([dim]{saved_entry['id']} → {ws_path}[/dim])"
+        )
+        if saved_entry.get("diff_vs_prev"):
+            d_prev = saved_entry["diff_vs_prev"]
+            _render_diff_table(
+                d_prev,
+                title=(
+                    f"Auto-Diff: {saved_entry.get('prev_label')} → {saved_entry['label']} "
+                    f"(Improved: {d_prev['n_improved']}, Regressed: {d_prev['n_regressed']})"
+                ),
+            )
     _emit_json(report, json_out)
+
+
+@app.command()
+def watch(
+    folder: Path = typer.Argument(..., help="Bounce folder to watch for new master WAVs or stem subfolders"),
+    workspace: Optional[Path] = typer.Option(
+        None, "--workspace", help="Studio workspace dir (default: ~/.dropcheck/studio_workspace)"
+    ),
+    studio_url: Optional[str] = typer.Option(
+        None, "--studio-url", help="Optional localhost Studio URL (e.g. http://127.0.0.1:8765) to POST /api/ingest"
+    ),
+    debounce: float = typer.Option(2.0, "--debounce", help="Seconds a bounce must remain unchanged before ingesting"),
+    poll_interval: float = typer.Option(0.5, "--poll-interval", help="Folder poll interval in seconds"),
+    process_existing: bool = typer.Option(False, "--process-existing", help="Ingest bounces already present at startup"),
+    bpm: Optional[float] = typer.Option(None, "--bpm", help="Track BPM (auto-detected if omitted)"),
+    key: Optional[str] = typer.Option(None, "--key", help="Root bass key or Hz (auto-detected if omitted)"),
+    bass_style: str = typer.Option("rolling_16th", "--bass-style", help="Bass timing: rolling_16th | offbeat_8th | sustained_sub"),
+    drop_bar: Optional[int] = typer.Option(None, "--drop-bar", help="1-based bar to start drop audit window"),
+    drop_bars: int = typer.Option(8, "--drop-bars", help="Bars in drop audit window"),
+    refs: Optional[Path] = typer.Option(None, "--refs", help="Optional folder of commercial reference tracks"),
+    profile: str = typer.Option("club", "--profile", help="True Peak guideline: 'club' (-0.5 dBTP) or 'distrokid' (-1.0 dBTP)"),
+) -> None:
+    """Watch a DAW bounce folder with debounced file-stability detection, auto-audit, auto-diff, and live Studio sync."""
+    watch_dir = folder.expanduser()
+    if not watch_dir.exists() or not watch_dir.is_dir():
+        console.print(f"[bold red]Watch folder not found:[/bold red] {watch_dir}")
+        raise typer.Exit(code=2)
+
+    ws_dir = workspace.expanduser() if workspace else DEFAULT_WORKSPACE_DIR
+    dest_line = f"Studio API: [cyan]{studio_url}[/cyan]" if studio_url else f"Workspace: [cyan]{ws_dir}[/cyan]"
+    console.print(Panel(
+        f"Watching [bold cyan]{watch_dir.resolve()}[/bold cyan] (debounce {debounce:.1f}s · poll {poll_interval:.2f}s)\n"
+        f"{dest_line}\n"
+        "[dim]Drop any DAW master bounce or stem subfolder here — half-written WAVs are held until stable. Ctrl+C to stop.[/dim]",
+        title="dropcheck Bounce Watch",
+    ))
+
+    def _on_event(kind: str, payload: dict) -> None:
+        if kind == "detected":
+            console.print(f"[cyan]→ Stabilized {payload['kind']}:[/cyan] [bold]{payload['label']}[/bold] — running audit...")
+        elif kind == "ingested":
+            rep = payload.get("report") or {}
+            ebu = rep.get("master_ebur128") or {}
+            ph = rep.get("phase") or {}
+            parts = [f"[bold green]✓ Ingested {payload['snapshot_label']}[/bold green] ([dim]{payload['snapshot_id']}[/dim])"]
+            if ebu.get("lufs") is not None:
+                parts.append(f"{ebu['lufs']:.2f} LUFS / {ebu.get('true_peak_db', 0.0):+.2f} dBTP")
+            if ph.get("handoff_phase_deg") is not None:
+                parts.append(f"K+B {ph['handoff_phase_signed_deg']:+.1f}° ({ph['status']})")
+            console.print("  |  ".join(parts))
+            d_prev = payload.get("diff_vs_prev")
+            if isinstance(d_prev, dict):
+                _render_diff_table(
+                    d_prev,
+                    title=(
+                        f"Bounce Diff: {payload.get('prev_label')} → {payload['snapshot_label']} "
+                        f"(Improved: {d_prev['n_improved']}, Regressed: {d_prev['n_regressed']})"
+                    ),
+                )
+        elif kind == "error":
+            console.print(f"[bold red]✕ Failed ingesting {payload.get('label')}:[/bold red] {payload.get('error')}")
+
+    try:
+        watch_folder(
+            watch_dir,
+            workspace_dir=ws_dir,
+            studio_url=studio_url,
+            debounce_s=debounce,
+            poll_interval_s=poll_interval,
+            process_existing=process_existing,
+            bpm=bpm,
+            key=key,
+            bass_style=bass_style,
+            drop_bar=drop_bar,
+            drop_bars=drop_bars,
+            refs_dir=refs,
+            profile=profile,
+            on_event=_on_event,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+    except KeyboardInterrupt:
+        console.print("\n[dim]Stopped watching.[/dim]")
 
 
 @app.command()
@@ -241,23 +383,7 @@ def diff(
     if str(json_out) == "-":
         _emit_json(res, json_out)
         return
-    tbl = Table(title=f"Bounce Regression Diff (Improved: {res['n_improved']}, Regressed: {res['n_regressed']})")
-    tbl.add_column("Metric")
-    tbl.add_column("Old", justify="right")
-    tbl.add_column("New", justify="right")
-    tbl.add_column("Delta", justify="right")
-    tbl.add_column("Status")
-    c_map = {"IMPROVED": "bold green", "REGRESSED": "bold red", "CHANGED": "cyan", "UNCHANGED": "dim"}
-    for row in res["changes"]:
-        c = c_map.get(row["status"], "white")
-        tbl.add_row(
-            row["metric"],
-            f"{row['old']} {row['unit']}",
-            f"{row['new']} {row['unit']}",
-            f"{row['delta']:+.3f}",
-            f"[{c}]{row['status']}[/{c}]",
-        )
-    console.print(tbl)
+    _render_diff_table(res)
     _emit_json(res, json_out)
 
 
@@ -279,10 +405,23 @@ def release(
     sub100 = res.get("sub_stereo_20_100") or {}
     badge = "[bold green]PASS[/bold green]" if res["passed"] else "[bold red]FAIL[/bold red]"
     target_lbl = "STREAMING" if target == "distrokid" else "CLUB WAV"
+    if target == "club":
+        codec_line = "Lossy Round-Trip TP: [dim]skipped (club lossless WAV)[/dim]"
+    elif no_codecs:
+        codec_line = "Lossy Round-Trip TP: [dim]skipped (--no-codecs)[/dim]"
+    else:
+        def _fmt_tp(v: float | None) -> str:
+            return f"{v:+.2f} dBTP" if v is not None else "unavailable"
+
+        codec_line = (
+            f"Lossy Round-Trip TP: AAC 256k = {_fmt_tp(c.get('aac_256k'))}  |  "
+            f"Vorbis 160k = {_fmt_tp(c.get('vorbis_160k'))}  |  "
+            f"Opus 160k = {_fmt_tp(c.get('opus_160k'))}"
+        )
     console.print(Panel(
         f"Overall ({target_lbl}): {badge}\n"
         f"EBU R128: I = {e['lufs']:.2f} LUFS  |  TP = {e['true_peak_db']:+.2f} dBTP (guideline <= {res['tp_ceiling_dbtp']:.1f})  |  LRA = {e['lra']:.1f} LU\n"
-        f"Lossy Round-Trip TP: AAC 256k = {c.get('aac_256k')} dBTP  |  Vorbis 160k = {c.get('vorbis_160k')} dBTP  |  Opus 160k = {c.get('opus_160k')} dBTP\n"
+        f"{codec_line}\n"
         f"Streaming Norm Estimate: Spotify {sn['spotify_gain_db']:+.1f} dB  |  Apple {sn['apple_music_gain_db']:+.1f} dB  |  YouTube {sn['youtube_gain_db']:+.1f} dB\n"
         f"Clipped Samples: {res['clipped_samples']}  |  20-100 Hz Mono Loss: {sub100.get('mono_loss_db')} dB (S/M {sub100.get('side_to_mid_db')} dB)  |  Ending: {(res.get('outro_exit') or {}).get('reason', '-')}",
         title=f"Release QC — {master.name}",
@@ -378,15 +517,18 @@ def ui(
     import uvicorn
     from dropcheck.web.app import create_app
 
-    if host.strip() in ("0.0.0.0", "::", "[::]"):
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    norm_host = host.strip().lower().strip("[]")
+    if norm_host not in allowed:
         console.print(
-            "[bold red]Refusing wildcard bind host.[/bold red] dropcheck Studio accepts local file paths and is "
-            "designed strictly for localhost (`127.0.0.1`, `localhost`, or `::1`)."
+            "[bold red]Refusing non-localhost bind host.[/bold red] dropcheck Studio accepts local file paths and is "
+            "designed strictly for loopback hosts (`127.0.0.1`, `localhost`, or `::1`)."
         )
         raise typer.Exit(code=2)
 
-    ws_dir = (workspace.expanduser() if workspace else (Path.home() / ".dropcheck" / "studio_workspace"))
-    url = f"http://{host}:{port}"
+    ws_dir = (workspace.expanduser() if workspace else DEFAULT_WORKSPACE_DIR)
+    url_host = f"[{norm_host}]" if ":" in norm_host else norm_host
+    url = f"http://{url_host}:{port}"
     console.print(Panel(
         f"Starting local dropcheck Studio at [bold cyan]{url}[/bold cyan]\n"
         f"[dim]100% local · Zero cloud uploads · Bounce history saved in {ws_dir} · Ctrl+C to stop[/dim]",
@@ -403,10 +545,7 @@ def ui(
 
         threading.Thread(target=_open, daemon=True).start()
 
-    allowed = {"127.0.0.1", "localhost", "::1"}
-    if host not in allowed:
-        allowed.add(host)
-    uvicorn.run(create_app(workspace_dir=ws_dir, allowed_hosts=allowed), host=host, port=port, log_level="warning")
+    uvicorn.run(create_app(workspace_dir=ws_dir, allowed_hosts=allowed), host=norm_host, port=port, log_level="warning")
 
 
 @app.command()

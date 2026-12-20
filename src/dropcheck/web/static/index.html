@@ -22,6 +22,7 @@
     <div class="top-tools">
       <button id="btn-grid-drawer" class="pill-btn" type="button" title="Tempo-locked delay &amp; reverb calculator">BPM Sync</button>
       <button id="btn-tech-toggle" class="pill-btn" type="button" title="Show raw DSP measurements alongside plain English">DSP Numbers: Off</button>
+      <div id="live-sync-pill" class="pill-sync" title="Live watch-folder &amp; CLI workspace sync (SSE)"><span class="sync-dot"></span><span id="live-sync-text">Live Sync</span></div>
       <div class="pill-local">100% LOCAL</div>
     </div>
   </header>
@@ -102,6 +103,24 @@
 
     <!-- TAB 2: BLIND A/B LISTENING ROOM -->
     <section id="tab-ab" class="panel">
+      <div id="ab-auto-queue" class="card auto-queue-bar">
+        <div>
+          <div class="auto-queue-title">Auto-Blind-A/B Queue <span class="badge info">ZERO SPOILERS</span></div>
+          <p id="ab-queue-summary" class="hint" style="margin:2px 0 0">Run <code>dropcheck watch &lt;folder&gt;</code> or <code>dropcheck audit --save-workspace</code> to queue bounces automatically with zero filenames.</p>
+        </div>
+        <div class="auto-queue-controls">
+          <select id="ab-queue-count" aria-label="Number of latest bounces to queue" style="width:auto">
+            <option value="2">Latest 2</option>
+            <option value="3" selected>Latest 3</option>
+            <option value="4">Latest 4</option>
+          </select>
+          <button id="btn-ab-auto-load" type="button" class="btn primary sm" disabled>Blind A/B Latest</button>
+          <label class="auto-chk" title="Automatically shuffle newly ingested bounces into the Blind A/B deck when playback is stopped">
+            <input type="checkbox" id="ab-auto-toggle" /> Auto-queue on new bounce
+          </label>
+        </div>
+      </div>
+
       <form id="ab-form" class="card form-grid">
         <div class="card-head">
           <div>
@@ -386,6 +405,8 @@
     </div>
     <div id="grid-table"></div>
   </aside>
+
+  <div id="live-toast" class="live-toast hidden" role="status" aria-live="polite"></div>
 
   <footer class="footer">
     <span>dropcheck · Truth-tested physical metrology. Metrics catch physical defects—your ears always judge the music.</span>

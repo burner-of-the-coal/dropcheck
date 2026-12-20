@@ -1,7 +1,172 @@
-/* dropcheck Studio v0.4.0 — Progressive Tab 1, True Subprocess Cancel, Retina Canvas & Calibrated QC */
+/* dropcheck Studio v0.5.0 — Black-Box Bounce Gateway, Auto-Blind-A/B Queue & Zero-Bloat AI Mentor Export */
 (() => {
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const basenameOnly = (p) => {
+    if (!p) return "";
+    const parts = String(p).split(/[\\/]/);
+    return parts[parts.length - 1] || String(p);
+  };
+
+  async function copyTextToClipboard(text, btnEl, copiedLabel = "Copied!") {
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch (_) {}
+    if (!ok) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+      document.body.removeChild(ta);
+    }
+    if (btnEl) {
+      const orig = btnEl.dataset.origLabel || btnEl.textContent;
+      btnEl.dataset.origLabel = orig;
+      btnEl.textContent = ok ? copiedLabel : "Copy failed";
+      btnEl.classList.toggle("copied", ok);
+      clearTimeout(Number(btnEl.dataset.copyTimer || 0));
+      btnEl.dataset.copyTimer = String(setTimeout(() => {
+        btnEl.textContent = orig;
+        btnEl.classList.remove("copied");
+      }, 1500));
+    }
+    return ok;
+  }
+
+  function formatAiMentorPrompt(mode, report, extraDiff = null) {
+    if (!report) return "";
+    const fmt = (v, unit = "", signed = false) => {
+      if (v == null || Number.isNaN(Number(v))) return "-";
+      const n = Number(v);
+      const s = signed && n >= 0 ? `+${n}` : `${n}`;
+      return unit ? `${s} ${unit}` : s;
+    };
+
+    const lines = [
+      "You are my electronic music mixing & mastering mentor.",
+      "Below are verified physical DSP measurements from dropcheck (truth-tested audio metrology).",
+      "Rules:",
+      "- Treat these exact numbers as ground truth; do NOT invent target curves or claim an edit sounds better before I verify it in a blind A/B.",
+      "- Explain what is physically happening using clear hardware-synth & real-world analogies (oscilloscope wave collision, analog mixer headroom, club subwoofer physics).",
+      "- Prioritize the 1-3 highest-leverage DAW fixes and tell me what to listen for on headphones in a blind A/B check.",
+      "",
+    ];
+
+    if (mode === "quick_master") {
+      const rel = report.release_qc || {};
+      const ebu = report.master_ebur128 || {};
+      const sn = rel.streaming_normalization || {};
+      const codecs = rel.codec_roundtrip_tp_dbtp || {};
+      const sub = rel.sub_stereo_20_100 || rel.sub_stereo_20_150 || {};
+      const tel = report.drop_telemetry || {};
+      const rc = report.ref_comparison || {};
+      const targetName = report.profile === "distrokid" ? "Streaming Guideline (-1.0 dBTP)" : "Club / DJ WAV Guideline (-0.5 dBTP)";
+
+      lines.push("## dropcheck Quick Master & Release Report");
+      if (report.master) lines.push(`- Track: ${basenameOnly(report.master)}`);
+      lines.push(`- Profile: ${targetName} | Overall: ${rel.codecs_pending ? "CORE READY (codecs running)" : (rel.passed ? "PASS" : "FIX NEEDED")}`);
+      lines.push(`- Tempo: ${report.bpm ?? "-"} BPM${report.bpm_confident === false ? " (low confidence / non-4/4)" : ""}`);
+      lines.push(`- Loudness (EBU R128): ${fmt(ebu.lufs, "LUFS")} | True Peak: ${fmt(ebu.true_peak_db, "dBTP", true)} | LRA: ${fmt(ebu.lra, "LU")} | PLR: ${fmt(ebu.plr_db, "dB")}`);
+      lines.push(`- Streaming Norm Est: Spotify ${fmt(sn.spotify_gain_db, "dB", true)} | Apple ${fmt(sn.apple_music_gain_db, "dB", true)} | YouTube ${fmt(sn.youtube_gain_db, "dB", true)}`);
+      if (rel.codecs_checked) {
+        lines.push(`- Lossy Codec Round-Trip TP: AAC 256k ${fmt(codecs.aac_256k, "dBTP", true)} | Vorbis 160k ${fmt(codecs.vorbis_160k, "dBTP", true)} | Opus 160k ${fmt(codecs.opus_160k, "dBTP", true)}`);
+      }
+      lines.push(`- Sub-Bass Mono (20-100 Hz): mono loss ${fmt(sub.mono_loss_db, "dB")} | Side/Mid ${fmt(sub.side_to_mid_db, "dB")} | corr ${sub.corr ?? "-"} | tier: ${rel.sub_mono_tier || "-"}`);
+      lines.push(`- Clipped Samples: ${rel.clipped_samples ?? 0} | Low-End Share (20-150 Hz): ${fmt(tel.low_pct_st, "%")} | Ending Check: ${(rel.outro_exit || {}).reason || "-"}`);
+      if (Array.isArray(report.tonal_zones) && report.tonal_zones.length) {
+        lines.push("- Tonal Zones: " + report.tonal_zones.map((z) => `${z.zone} ${z.level_db} dB`).join(" | "));
+      }
+      if (rc.n_refs > 0) {
+        lines.push(`- Reference Diff (${rc.n_refs} refs): 16-band RMS err = ${rc.spec_rms_err_db} dB`);
+      }
+    } else if (mode === "kb") {
+      const ph = report.phase || {};
+      const sub = ph.sub_stereo || {};
+      const tel = report.drop_telemetry || {};
+      lines.push("## dropcheck Kick + Bass Phase Report");
+      if (report.kick || report.bass) {
+        lines.push(`- Stems: kick=${basenameOnly(report.kick)} | bass=${basenameOnly(report.bass)}`);
+      }
+      lines.push(`- Style: ${report.bass_style || ph.bass_style || "rolling_16th"} | Tempo: ${report.bpm ?? "-"} BPM | Root: ${ph.primary_note || "-"} (${ph.primary_f0_hz ?? "-"} Hz) | Beats: ${ph.beats_analyzed ?? "-"}`);
+      lines.push(`- Handoff Status: ${ph.status || "-"} | Signed Phase: ${fmt(ph.handoff_phase_signed_deg, "deg", true)} (abs ${fmt(ph.handoff_phase_deg, "deg")}) | 80 ms Coherent Sum Gain: ${fmt(ph.handoff_cancel_80ms_db, "dB", true)}`);
+      lines.push(`- Exact DAW Fix: nudge bass timing ${fmt(ph.fix_nudge_ms, "ms", true)} OR shift bass synth phase ${fmt(ph.fix_shift_deg, "deg", true)}`);
+      lines.push(`- Sub Stereo (20-150 Hz): Side/Mid ${fmt(sub.side_to_mid_db, "dB")} | corr ${sub.corr ?? "-"} | mono loss ${fmt(sub.mono_loss_db, "dB")}`);
+      lines.push(`- Drop Punch: K0/B23 ${fmt(tel.k0_over_b23_db, "dB", true)} | K_full ${fmt(tel.k_full_mid_db, "dB")} | K_low ${fmt(tel.k_low_mid_db, "dB")} | Low share ${fmt(tel.low_pct_st, "%")}`);
+      const mn = ph.per_note_phase_deg || {};
+      const mnKeys = Object.keys(mn);
+      if (mnKeys.length > 1) {
+        lines.push("- Multi-Note Phase: " + mnKeys.map((k) => `${k}: ${fmt(mn[k].phase_signed_deg, "deg", true)} (${mn[k].beats}b)`).join(" | "));
+      }
+    } else if (mode === "audit") {
+      const ebu = report.master_ebur128;
+      const ph = report.phase;
+      const gr = report.limiter_gr;
+      const stems = report.stems;
+      const rc = report.ref_comparison || {};
+      const seams = report.seams || {};
+      const diff = extraDiff || report.diff_vs_prev || null;
+
+      lines.push("## dropcheck Full Mix & Stem Audit Report");
+      if (report.snapshot_label || report.master) {
+        lines.push(`- Bounce: ${report.snapshot_label || basenameOnly(report.master)} | Profile: ${report.profile || "club"} | Tempo: ${report.bpm ?? "-"} BPM`);
+      }
+      if (ebu) {
+        lines.push(`- Master EBU R128: ${fmt(ebu.lufs, "LUFS")} | True Peak: ${fmt(ebu.true_peak_db, "dBTP", true)} | LRA: ${fmt(ebu.lra, "LU")} | PLR: ${fmt(ebu.plr_db, "dB")}`);
+      }
+      if (ph) {
+        lines.push(`- Kick+Bass Handoff (${ph.bass_style || report.bass_style || "rolling_16th"}): ${ph.status} | ${fmt(ph.handoff_phase_signed_deg, "deg", true)} | 80 ms sum ${fmt(ph.handoff_cancel_80ms_db, "dB", true)} | fix ${fmt(ph.fix_nudge_ms, "ms", true)}`);
+      }
+      if (gr) {
+        const srcLbl = gr.source === "stem_sum_approx" ? "approx. stems -> master" : "exact premaster -> master";
+        lines.push(`- Master Dynamics (${srcLbl}): Peak GR ${fmt(gr.peak_gr_db, "dB")} | RMS GR ${fmt(gr.rms_gr_db, "dB")} | Lag ${gr.lag_samples ?? 0} smp`);
+      }
+      if (stems) {
+        lines.push(`- Stems (${stems.n_stems}): All-Music Sub Rumble (20-150 Hz) = ${fmt(stems.all_music_sub_leak_db, "dB")} re K+B`);
+        const hotStems = (stems.stems || []).filter((s) => (s.clipped_samples || 0) > 0 || (s.sub_leak_db != null && s.sub_leak_db > -45));
+        if (hotStems.length) {
+          lines.push("- Flagged Stems: " + hotStems.map((s) => `${s.name} [${s.role}] peak ${s.peak_dbfs} dBFS, clips ${s.clipped_samples}, sub leak ${s.sub_leak_db ?? "-"} dB`).join("; "));
+        }
+        const pb0 = (stems.peak_blame || [])[0];
+        if (pb0) {
+          const loc = pb0.bar ? `Bar ${pb0.bar}` : `${pb0.time_s}s`;
+          const shares = Object.entries(pb0.shares_pct || {}).slice(0, 4).map(([k, v]) => `${k} ${v}%`).join(", ");
+          lines.push(`- Worst Peak Blame (${loc}, ${pb0.peak_dbfs} dBFS): ${shares}`);
+        }
+      }
+      lines.push(`- Boundary Seams Flagged: ${seams.n_flagged ?? 0}`);
+      if (rc.n_refs > 0) {
+        lines.push(`- Reference Diff (${rc.n_refs} refs): 16-band RMS err = ${rc.spec_rms_err_db} dB`);
+      }
+      if (diff && Array.isArray(diff.changes) && diff.changes.length) {
+        const notable = diff.changes.filter((c) => c.status !== "UNCHANGED");
+        if (notable.length) {
+          const prevLbl = report.prev_label ? ` vs ${report.prev_label}` : "";
+          lines.push(`- Bounce Diff${prevLbl} (Improved: ${diff.n_improved}, Regressed: ${diff.n_regressed}): ` +
+            notable.slice(0, 6).map((c) => `${c.metric} ${c.old}->${c.new} ${c.unit} (${c.status})`).join("; "));
+        }
+      }
+    }
+
+    const rxs = report.prescriptions || [];
+    lines.push("");
+    lines.push("### Verified Physical Findings");
+    if (!rxs.length) {
+      lines.push("- None — all automated physical checks passed.");
+    } else {
+      rxs.forEach((r) => {
+        lines.push(`- [${r.severity}] ${r.target}: ${r.measurement} -> ${r.action}`);
+      });
+    }
+    return lines.join("\n");
+  }
 
   // Prevent accidental browser file-navigation if user drops slightly outside a dropzone
   window.addEventListener("dragover", (e) => e.preventDefault());
@@ -121,18 +286,17 @@
   const kbDeck = createLoopDeck();
 
   // ---------------- Global Controls: Tabs, Tech Numbers Toggle, BPM Sync ----------------
+  function switchTab(tabName) {
+    abDeck.stop();
+    kbDeck.stop();
+    updateAbUi();
+    updateKbAuditionButtons();
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  }
+
   document.querySelectorAll(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      // Stop both decks when leaving tabs so audio never overlaps across tabs
-      abDeck.stop();
-      kbDeck.stop();
-      updateAbUi();
-      updateKbAuditionButtons();
-      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      $(`#tab-${btn.dataset.tab}`).classList.add("active");
-    });
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
   const techBtn = $("#btn-tech-toggle");
@@ -237,7 +401,7 @@
   }
 
   // ---------------- Live Non-Blocking Job Runner (XHR upload + Server Step Polling + Progressive Partial + Cancel) ----------------
-  async function runTrackedJob({ endpoint, formData, submitBtn, statusEl, progressEl, resultsEl, busyLabel, onPartial }) {
+  async function runTrackedJob({ endpoint, formData, jsonBody, submitBtn, statusEl, progressEl, resultsEl, busyLabel, onPartial }) {
     const origLabel = submitBtn ? submitBtn.innerHTML : "";
     let activeXhr = null;
     let activeJobId = null;
@@ -310,18 +474,22 @@
     };
 
     try {
-      formData.set("async_job", "true");
       const startResp = await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         activeXhr = xhr;
         xhr.open("POST", endpoint, true);
-        xhr.upload.onprogress = (ev) => {
-          if (ev.lengthComputable && ev.total > 4096) {
-            const frac = ev.loaded / ev.total;
-            const mb = (ev.total / (1024 * 1024)).toFixed(1);
-            setBar(frac * 8, `Transferring ${mb} MB locally (${Math.round(frac * 100)}%)...`);
-          }
-        };
+        if (jsonBody !== undefined) {
+          xhr.setRequestHeader("Content-Type", "application/json");
+        } else {
+          formData.set("async_job", "true");
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 4096) {
+              const frac = ev.loaded / ev.total;
+              const mb = (ev.total / (1024 * 1024)).toFixed(1);
+              setBar(frac * 8, `Transferring ${mb} MB locally (${Math.round(frac * 100)}%)...`);
+            }
+          };
+        }
         xhr.onload = () => {
           activeXhr = null;
           let parsed = {};
@@ -331,7 +499,11 @@
         };
         xhr.onerror = () => { activeXhr = null; reject(new Error("Local server connection error")); };
         xhr.onabort = () => { activeXhr = null; reject(new Error("__CANCELLED__")); };
-        xhr.send(formData);
+        if (jsonBody !== undefined) {
+          xhr.send(JSON.stringify({ ...jsonBody, async_job: true }));
+        } else {
+          xhr.send(formData);
+        }
       });
 
       if (cancelled) throw new Error("__CANCELLED__");
@@ -413,32 +585,53 @@
     return `<span class="tip" title="${esc(text)}">?</span>`;
   }
 
-  function renderPrescriptions(el, rxs) {
+  function renderPrescriptions(el, rxs, mentorCtx = null) {
+    const mentorBtnHtml = mentorCtx
+      ? `<button type="button" class="btn secondary sm btn-mentor" title="Copy verified DSP measurements + hardware-synth mentoring prompt for Claude or ChatGPT">Copy for AI Mentor</button>`
+      : "";
     if (!rxs || !rxs.length) {
       el.innerHTML = `
-        <h3>Action Plan</h3>
+        <div class="card-head">
+          <h3>Action Plan</h3>
+          ${mentorBtnHtml}
+        </div>
         <p>${badge("pass", "ALL PHYSICAL CHECKS CLEAN")}</p>
         <p class="hint">No clipping, phase cancellation, or release defects detected. Always trust your ears with a blind A/B check for musicality.</p>
       `;
-      return;
-    }
-    const cards = rxs.map((r) => {
-      const sev = String(r.severity || "INFO").toLowerCase();
-      const title = r.title || r.target;
-      const plain = r.plain_english || r.action;
-      return `
-        <div class="rx-item ${esc(sev)}">
-          <div class="rx-head">
-            ${badge(r.severity)}
-            <span class="rx-title">${esc(title)}</span>
-            <span class="rx-target">${esc(r.target)}</span>
+    } else {
+      const cards = rxs.map((r) => {
+        const sev = String(r.severity || "INFO").toLowerCase();
+        const title = r.title || r.target;
+        const plain = r.plain_english || r.action;
+        return `
+          <div class="rx-item ${esc(sev)}">
+            <div class="rx-head">
+              ${badge(r.severity)}
+              <span class="rx-title">${esc(title)}</span>
+              <span class="rx-target">${esc(r.target)}</span>
+            </div>
+            <p class="rx-plain">${esc(plain)}</p>
+            <div class="rx-tech tech-only"><strong>Measured:</strong> ${esc(r.measurement)} &nbsp;·&nbsp; <strong>DSP:</strong> ${esc(r.action)}</div>
           </div>
-          <p class="rx-plain">${esc(plain)}</p>
-          <div class="rx-tech tech-only"><strong>Measured:</strong> ${esc(r.measurement)} &nbsp;·&nbsp; <strong>DSP:</strong> ${esc(r.action)}</div>
+        `;
+      }).join("");
+      el.innerHTML = `
+        <div class="card-head">
+          <h3>What To Fix Next (${rxs.length})</h3>
+          ${mentorBtnHtml}
         </div>
+        <div class="rx-list">${cards}</div>
       `;
-    }).join("");
-    el.innerHTML = `<h3>What To Fix Next (${rxs.length})</h3><div class="rx-list">${cards}</div>`;
+    }
+    if (mentorCtx) {
+      const btn = el.querySelector(".btn-mentor");
+      if (btn) {
+        btn.addEventListener("click", () => {
+          const text = formatAiMentorPrompt(mentorCtx.mode, mentorCtx.report, mentorCtx.extraDiff || null);
+          copyTextToClipboard(text, btn, "Copied for AI Mentor!");
+        });
+      }
+    }
   }
 
   function drawSpectrumOrDiff(canvasId, diffMap, rawSpecMap) {
@@ -610,7 +803,7 @@
       </div>
     `;
 
-    renderPrescriptions($("#quick-rx"), d.prescriptions);
+    renderPrescriptions($("#quick-rx"), d.prescriptions, { mode: "quick_master", report: d });
 
     const gRows = (rel.gate_details || []).map((g) => {
       let cellBadge;
@@ -687,6 +880,7 @@
 
   // ---------------- TAB 2: CLICK-FREE BLIND A/B LISTENING ROOM ----------------
   let abSession = null;
+  let abRevealed = false;
   let abVerdicts = {};
   let abRaf = null;
 
@@ -746,51 +940,35 @@
     $("#ab-progress").style.width = `${(cur / Math.max(dur, 0.01)) * 100}%`;
   });
 
-  $("#ab-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const form = e.target;
-    abDeck.stop();
-    abSession = null;
-    abVerdicts = {};
-    $("#ab-revealed").classList.add("hidden");
-
-    const fd = new FormData(form);
-    appendDropzoneFiles(fd, "ab-tracks", "files");
-    const job = await runTrackedJob({
-      endpoint: "/api/ab/create",
-      formData: fd,
-      submitBtn: form.querySelector('button[type="submit"]'),
-      statusEl: $("#ab-status"),
-      progressEl: $("#ab-progress-job"),
-      resultsEl: $("#ab-room"),
-      busyLabel: "Building Blind Pack...",
-    });
-    if (!job) return;
-
-    const data = job.data;
+  async function activateAbSession(data, elapsed_s, jobHelper, statusPrefix = "Ready") {
     try {
-      // Keep progress bar open while decoding WAV buffers (zero dead clicks!)
-      job.setBar(96, `Decoding ${data.slots.length} audio clips for click-free switching...`);
+      if (jobHelper && jobHelper.setBar) {
+        jobHelper.setBar(96, `Decoding ${data.slots.length} audio clips for click-free switching...`);
+      }
       const urlMap = {};
+      abVerdicts = {};
       data.slots.forEach((s) => {
         urlMap[s.slot] = s.audio_url;
         abVerdicts[s.slot] = { verdict: "", notes: "" };
       });
       await abDeck.loadUrls(urlMap);
-      job.hideProgress();
+      if (jobHelper && jobHelper.hideProgress) jobHelper.hideProgress();
     } catch (err) {
-      job.hideProgress();
+      if (jobHelper && jobHelper.hideProgress) jobHelper.hideProgress();
       $("#ab-status").classList.add("err");
       $("#ab-status").textContent = `Audio decode failed: ${err.message}`;
-      return;
+      return false;
     }
 
     abSession = data;
+    abRevealed = false;
+    $("#ab-revealed").classList.add("hidden");
     const trimNote = data.headroom_trim_db && data.headroom_trim_db < 0 ? ` (headroom-safe ${data.target_lufs} LUFS)` : ` @ ${data.target_lufs} LUFS`;
     const modeLbl = (data.mode === "linear115" ? "Fair Volume Match" : "Club Loudness Check") + trimNote;
     $("#ab-mode-badge").textContent = modeLbl;
     $("#ab-room").classList.remove("hidden");
-    $("#ab-status").textContent = `Ready in ${job.elapsed_s}s (${data.slots.length} anonymous slots). Press Space or keys 1–${Math.min(9, data.slots.length)}.`;
+    $("#ab-status").classList.remove("err");
+    $("#ab-status").textContent = `${statusPrefix} in ${elapsed_s}s (${data.slots.length} anonymous slots). Press Space or keys 1–${Math.min(9, data.slots.length)}.`;
 
     $("#ab-slots").innerHTML = data.slots.map((s, idx) => `
       <div class="slot-card" data-slot="${esc(s.slot)}">
@@ -823,6 +1001,95 @@
     document.querySelectorAll(".vnote").forEach((inp) => {
       inp.addEventListener("input", () => { abVerdicts[inp.dataset.slot].notes = inp.value; });
     });
+    return true;
+  }
+
+  let abEligibleCount = 0;
+  let autoQueueBusy = false;
+
+  const autoToggleEl = $("#ab-auto-toggle");
+  try {
+    autoToggleEl.checked = localStorage.getItem("dropcheck_auto_ab_queue") === "1";
+  } catch (_) {}
+  autoToggleEl.addEventListener("change", () => {
+    try { localStorage.setItem("dropcheck_auto_ab_queue", autoToggleEl.checked ? "1" : "0"); } catch (_) {}
+  });
+
+  function updateAutoAbQueueUi(eligibleCount) {
+    abEligibleCount = Math.max(0, Number(eligibleCount || 0));
+    const btn = $("#btn-ab-auto-load");
+    const sum = $("#ab-queue-summary");
+    if (abEligibleCount >= 2) {
+      const want = Math.min(abEligibleCount, parseInt($("#ab-queue-count").value, 10) || 3);
+      btn.disabled = false;
+      btn.textContent = `Blind A/B Latest ${want}`;
+      sum.textContent = `${abEligibleCount} ingested bounce iterations available on disk — zero filenames shown until Reveal.`;
+    } else if (abEligibleCount === 1) {
+      btn.disabled = true;
+      btn.textContent = "Blind A/B Latest";
+      sum.textContent = "1 ingested bounce ready — drop 1 more bounce via `dropcheck watch` or `dropcheck audit --save-workspace` to unlock Blind A/B.";
+    } else {
+      btn.disabled = true;
+      btn.textContent = "Blind A/B Latest";
+      sum.innerHTML = "Run <code>dropcheck watch &lt;folder&gt;</code> or <code>dropcheck audit --save-workspace</code> to queue bounces automatically with zero filenames.";
+    }
+  }
+  $("#ab-queue-count").addEventListener("change", () => updateAutoAbQueueUi(abEligibleCount));
+
+  async function loadAutoAbQueue({ reason = "Queued" } = {}) {
+    if (autoQueueBusy || abEligibleCount < 2) return false;
+    autoQueueBusy = true;
+    try {
+      abDeck.stop();
+      abSession = null;
+      abVerdicts = {};
+      $("#ab-revealed").classList.add("hidden");
+
+      const form = $("#ab-form");
+      const modeVal = form.querySelector('input[name="mode"]')?.value || "linear115";
+      const clipBars = parseInt(form.querySelector('input[name="clip_bars"]')?.value, 10) || 8;
+      const count = Math.max(2, Math.min(4, parseInt($("#ab-queue-count").value, 10) || 3));
+
+      const job = await runTrackedJob({
+        endpoint: "/api/ab/from-snapshots",
+        jsonBody: { count, mode: modeVal, clip_bars: clipBars },
+        submitBtn: $("#btn-ab-auto-load"),
+        statusEl: $("#ab-status"),
+        progressEl: $("#ab-progress-job"),
+        resultsEl: $("#ab-room"),
+        busyLabel: "Queueing Bounces...",
+      });
+      if (!job) return false;
+      return await activateAbSession(job.data, job.elapsed_s, job, reason);
+    } finally {
+      autoQueueBusy = false;
+      updateAutoAbQueueUi(abEligibleCount);
+    }
+  }
+
+  $("#btn-ab-auto-load").addEventListener("click", () => loadAutoAbQueue({ reason: "Loaded latest bounces" }));
+
+  $("#ab-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    abDeck.stop();
+    abSession = null;
+    abVerdicts = {};
+    $("#ab-revealed").classList.add("hidden");
+
+    const fd = new FormData(form);
+    appendDropzoneFiles(fd, "ab-tracks", "files");
+    const job = await runTrackedJob({
+      endpoint: "/api/ab/create",
+      formData: fd,
+      submitBtn: form.querySelector('button[type="submit"]'),
+      statusEl: $("#ab-status"),
+      progressEl: $("#ab-progress-job"),
+      resultsEl: $("#ab-room"),
+      busyLabel: "Building Blind Pack...",
+    });
+    if (!job) return;
+    await activateAbSession(job.data, job.elapsed_s, job, "Ready");
   });
 
   $("#ab-reveal").addEventListener("click", async () => {
@@ -864,6 +1131,7 @@
         `;
       }
       const el = $("#ab-revealed");
+      abRevealed = true;
       el.classList.remove("hidden");
       el.innerHTML = `
         <h3>Spoiler Key Revealed</h3>
@@ -1060,7 +1328,7 @@
     } else {
       $("#kb-multinote").classList.add("hidden");
     }
-    renderPrescriptions($("#kb-rx"), data.prescriptions);
+    renderPrescriptions($("#kb-rx"), data.prescriptions, { mode: "kb", report: data });
   });
 
   // ---------------- TAB 4: DEEP STEM AUDIT & PERSISTENT BOUNCE HISTORY ----------------
@@ -1099,7 +1367,7 @@
     });
   }
 
-  function renderAuditReport(data) {
+  function renderAuditReport(data, extraDiff = null) {
     $("#audit-results").classList.remove("hidden");
     const ebu = data.master_ebur128;
     const gr = data.limiter_gr;
@@ -1125,7 +1393,7 @@
     }
     $("#audit-kpis").innerHTML = kpis.join("");
 
-    renderPrescriptions($("#audit-rx"), data.prescriptions);
+    renderPrescriptions($("#audit-rx"), data.prescriptions, { mode: "audit", report: data, extraDiff: extraDiff || data.diff_vs_prev || null });
 
     if (stems && stems.stems && stems.stems.length) {
       const srows = stems.stems.map((r) => {
@@ -1193,14 +1461,29 @@
     drawGrooveHeatmap((data.drop_telemetry || {}).env5_16slot);
   }
 
+  function renderDiffTable(el, d) {
+    const rows = (d.changes || []).map((c) => `
+      <tr>
+        <td>${esc(c.metric)}</td>
+        <td class="num">${c.old} ${esc(c.unit)}</td>
+        <td class="num">${c.new} ${esc(c.unit)}</td>
+        <td class="num">${c.delta >= 0 ? "+" : ""}${c.delta}</td>
+        <td>${badge(c.status)}</td>
+      </tr>
+    `).join("");
+    el.innerHTML = `<table><thead><tr><th>Metric</th><th class="num">Old</th><th class="num">New</th><th class="num">Change</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
   async function refreshSnapshots() {
     try {
       const resp = await fetch("/api/snapshots");
-      if (!resp.ok) return;
+      if (!resp.ok) return [];
       const list = await resp.json();
+      const eligible = list.filter((s) => s.ab_eligible).length;
+      updateAutoAbQueueUi(eligible);
       if (!list.length) {
         $("#diff-box").classList.add("hidden");
-        return;
+        return list;
       }
       $("#diff-box").classList.remove("hidden");
       const opts = list.map((s) => `<option value="${esc(s.id)}">${esc(s.label)} (${s.lufs != null ? s.lufs.toFixed(1) + " LUFS" : s.id})</option>`).join("");
@@ -1210,16 +1493,25 @@
       $("#diff-new").selectedIndex = list.length - 1;
       $("#diff-run").disabled = list.length < 2;
 
-      const sRows = list.slice().reverse().map((s) => `
-        <tr class="snap-row" data-snap-id="${esc(s.id)}" title="Click to load this saved report">
-          <td><strong>${esc(s.label)}</strong></td>
-          <td class="num">${s.bpm ?? "-"}</td>
-          <td class="num">${s.lufs != null ? s.lufs.toFixed(1) + " LUFS" : "-"}</td>
-          <td class="num">${s.handoff_deg != null ? s.handoff_deg.toFixed(1) + "°" : "-"}</td>
-          <td class="num">${s.peak_gr_db != null ? s.peak_gr_db.toFixed(2) + " dB" : "-"}</td>
-          <td class="num"><button type="button" class="btn danger-ghost btn-del-snap" data-id="${esc(s.id)}">Delete</button></td>
-        </tr>
-      `).join("");
+      const sRows = list.slice().reverse().map((s) => {
+        const srcTag = s.source && s.source !== "ui" ? ` ${badge("info", s.source)}` : "";
+        let diffTag = "";
+        if (s.diff_summary) {
+          const ds = s.diff_summary;
+          if (ds.n_regressed > 0) diffTag = ` ${badge("regressed", `-${ds.n_regressed} reg`)}`;
+          else if (ds.n_improved > 0) diffTag = ` ${badge("improved", `+${ds.n_improved} imp`)}`;
+        }
+        return `
+          <tr class="snap-row" data-snap-id="${esc(s.id)}" title="Click to load this saved report">
+            <td><strong>${esc(s.label)}</strong>${srcTag}${diffTag}</td>
+            <td class="num">${s.bpm ?? "-"}</td>
+            <td class="num">${s.lufs != null ? s.lufs.toFixed(1) + " LUFS" : "-"}</td>
+            <td class="num">${s.handoff_deg != null ? s.handoff_deg.toFixed(1) + "°" : "-"}</td>
+            <td class="num">${s.peak_gr_db != null ? s.peak_gr_db.toFixed(2) + " dB" : "-"}</td>
+            <td class="num"><button type="button" class="btn danger-ghost btn-del-snap" data-id="${esc(s.id)}">Delete</button></td>
+          </tr>
+        `;
+      }).join("");
       $("#snap-list").innerHTML = `
         <table><thead><tr><th>Saved Bounce (click to view)</th><th class="num">BPM</th><th class="num">Loudness</th><th class="num">K+B Phase</th><th class="num">Peak GR</th><th></th></tr></thead><tbody>${sRows}</tbody></table>
       `;
@@ -1229,7 +1521,9 @@
           const r = await fetch(`/api/snapshots/${encodeURIComponent(tr.dataset.snapId)}`);
           if (r.ok) {
             const snap = await r.json();
-            renderAuditReport(snap.report);
+            const repWithMeta = { ...snap.report, snapshot_label: snap.label, prev_label: snap.prev_label, diff_vs_prev: snap.diff_vs_prev };
+            renderAuditReport(repWithMeta, snap.diff_vs_prev || null);
+            if (snap.diff_vs_prev) renderDiffTable($("#diff-results"), snap.diff_vs_prev);
             $("#audit-status").textContent = `Viewing saved bounce "${snap.label}"`;
           }
         });
@@ -1242,7 +1536,10 @@
           await refreshSnapshots();
         });
       });
-    } catch (_) {}
+      return list;
+    } catch (_) {
+      return [];
+    }
   }
 
   $("#diff-run").addEventListener("click", async () => {
@@ -1254,16 +1551,7 @@
       });
       const d = await resp.json();
       if (!resp.ok) throw new Error(d.detail || "Diff failed");
-      const rows = (d.changes || []).map((c) => `
-        <tr>
-          <td>${esc(c.metric)}</td>
-          <td class="num">${c.old} ${esc(c.unit)}</td>
-          <td class="num">${c.new} ${esc(c.unit)}</td>
-          <td class="num">${c.delta >= 0 ? "+" : ""}${c.delta}</td>
-          <td>${badge(c.status)}</td>
-        </tr>
-      `).join("");
-      $("#diff-results").innerHTML = `<table><thead><tr><th>Metric</th><th class="num">Old</th><th class="num">New</th><th class="num">Change</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table>`;
+      renderDiffTable($("#diff-results"), d);
     } catch (err) {
       $("#diff-results").innerHTML = `<p class="status-msg err">Diff error: ${esc(err.message)}</p>`;
     }
@@ -1328,10 +1616,7 @@
       `;
       document.querySelectorAll(".btn-copy").forEach((b) => {
         b.addEventListener("click", () => {
-          navigator.clipboard?.writeText(b.dataset.copy);
-          const orig = b.textContent;
-          b.textContent = "Copied!";
-          setTimeout(() => { b.textContent = orig; }, 900);
+          copyTextToClipboard(b.dataset.copy, b, "Copied!");
         });
       });
     } catch (err) {
@@ -1353,5 +1638,187 @@
   $("#grid-backdrop").addEventListener("click", closeGridDrawer);
   $("#grid-go").addEventListener("click", loadGrid);
 
-  refreshSnapshots();
+  // ---------------- Live Bounce Gateway Sync (SSE + Fallback Poll + Toast) ----------------
+  const knownSnapIds = new Set();
+  let toastHideTimer = null;
+
+  function showLiveToast({ title, body, actions = [] }) {
+    const el = $("#live-toast");
+    clearTimeout(toastHideTimer);
+    el.innerHTML = `
+      <div class="live-toast-head">
+        <span>${esc(title)}</span>
+        <button type="button" class="btn danger-ghost js-toast-close" title="Dismiss">×</button>
+      </div>
+      ${body ? `<div class="live-toast-body">${esc(body)}</div>` : ""}
+      ${actions.length ? `<div class="live-toast-actions">${actions.map((a, i) => `<button type="button" class="btn ${a.primary ? "primary" : "secondary"} sm js-toast-act" data-idx="${i}">${esc(a.label)}</button>`).join("")}</div>` : ""}
+    `;
+    el.classList.remove("hidden");
+    el.querySelector(".js-toast-close")?.addEventListener("click", () => el.classList.add("hidden"));
+    el.querySelectorAll(".js-toast-act").forEach((b) => {
+      b.addEventListener("click", () => {
+        el.classList.add("hidden");
+        const act = actions[parseInt(b.dataset.idx, 10)];
+        if (act && typeof act.onClick === "function") act.onClick();
+      });
+    });
+    toastHideTimer = setTimeout(() => el.classList.add("hidden"), 12000);
+  }
+
+  function hasActiveUnrevealedAbWork() {
+    if (!abSession || abRevealed) return false;
+    if (abDeck.isPlaying()) return true;
+    return Object.values(abVerdicts).some((v) => Boolean(v && (v.verdict || (v.notes && v.notes.trim()))));
+  }
+
+  async function handleWorkspaceUpdate(evtData) {
+    const latest = evtData.latest_snapshot || null;
+    updateAutoAbQueueUi(evtData.ab_eligible_count ?? 0);
+    const list = await refreshSnapshots();
+    const isBrandNew = Boolean(latest && !knownSnapIds.has(latest.id));
+    (list || []).forEach((s) => knownSnapIds.add(s.id));
+    if (latest) knownSnapIds.add(latest.id);
+
+    if (!isBrandNew || !latest) return;
+
+    // External ingest (watch / cli / ingest) triggers live UX
+    if (latest.source === "ui") return;
+
+    const autoOn = Boolean(autoToggleEl && autoToggleEl.checked);
+    const eligible = Number(evtData.ab_eligible_count || 0);
+    const blindActive = Boolean(abSession && !abRevealed);
+
+    // Zero-spoiler guard: while an unrevealed Blind A/B session is active, NEVER display
+    // bounce names, prev_label, LUFS, or diff numbers in a toast, and never wipe active votes!
+    if (blindActive) {
+      if (autoOn && eligible >= 2 && !hasActiveUnrevealedAbWork()) {
+        await loadAutoAbQueue({ reason: "Auto-queued latest bounces" });
+        showLiveToast({
+          title: "Blind A/B Queue Updated",
+          body: "Fresh anonymous deck ready — press Space + keys 1–4 on headphones.",
+        });
+      } else if (eligible >= 2) {
+        showLiveToast({
+          title: "New bounce ready in workspace",
+          body: "Active blind session kept intact (zero spoilers shown).",
+          actions: [{
+            label: "Load Fresh Blind Deck",
+            primary: true,
+            onClick: () => { switchTab("ab"); loadAutoAbQueue({ reason: "Loaded latest bounces" }); },
+          }],
+        });
+      }
+      return;
+    }
+
+    if (autoOn && eligible >= 2) {
+      const onAbTab = $("#tab-ab").classList.contains("active");
+      if (onAbTab) {
+        await loadAutoAbQueue({ reason: "Auto-queued latest bounces" });
+        showLiveToast({
+          title: "Blind A/B Queue Updated",
+          body: "Fresh anonymous deck ready — press Space + keys 1–4 on headphones.",
+        });
+      } else {
+        showLiveToast({
+          title: "New bounce ready for Blind A/B",
+          body: `${eligible} anonymous iterations ready (zero spoilers).`,
+          actions: [{
+            label: "Open & Load Blind Deck",
+            primary: true,
+            onClick: () => { switchTab("ab"); loadAutoAbQueue({ reason: "Auto-queued latest bounces" }); },
+          }],
+        });
+      }
+      return;
+    }
+
+    const parts = [];
+    if (latest.lufs != null) parts.push(`${latest.lufs.toFixed(1)} LUFS`);
+    if (latest.true_peak_db != null) parts.push(`${latest.true_peak_db >= 0 ? "+" : ""}${latest.true_peak_db.toFixed(2)} dBTP`);
+    if (latest.diff_summary && latest.prev_label) {
+      parts.push(`vs ${latest.prev_label}: +${latest.diff_summary.n_improved} imp / -${latest.diff_summary.n_regressed} reg`);
+    }
+    const toastActions = [
+      {
+        label: "View Audit",
+        primary: false,
+        onClick: async () => {
+          switchTab("audit");
+          const r = await fetch(`/api/snapshots/${encodeURIComponent(latest.id)}`);
+          if (r.ok) {
+            const snap = await r.json();
+            renderAuditReport({ ...snap.report, snapshot_label: snap.label, prev_label: snap.prev_label, diff_vs_prev: snap.diff_vs_prev }, snap.diff_vs_prev || null);
+            if (snap.diff_vs_prev) renderDiffTable($("#diff-results"), snap.diff_vs_prev);
+            $("#audit-status").textContent = `Live bounce "${snap.label}" (${snap.source})`;
+          }
+        },
+      },
+    ];
+    if (eligible >= 2) {
+      toastActions.push({
+        label: `Blind A/B Latest ${Math.min(eligible, parseInt($("#ab-queue-count").value, 10) || 3)}`,
+        primary: true,
+        onClick: () => { switchTab("ab"); loadAutoAbQueue({ reason: "Loaded latest bounces" }); },
+      });
+    }
+    showLiveToast({
+      title: `New bounce ingested: ${latest.label}`,
+      body: parts.join(" · "),
+      actions: toastActions,
+    });
+  }
+
+  function connectLiveEvents() {
+    const pill = $("#live-sync-pill");
+    const txt = $("#live-sync-text");
+    let pollFallbackTimer = null;
+
+    const startFallbackPoll = () => {
+      if (pollFallbackTimer) return;
+      pollFallbackTimer = setInterval(async () => {
+        const list = await refreshSnapshots();
+        const latest = list.length ? list[list.length - 1] : null;
+        if (latest && !knownSnapIds.has(latest.id)) {
+          await handleWorkspaceUpdate({
+            latest_snapshot: latest,
+            ab_eligible_count: list.filter((s) => s.ab_eligible).length,
+          });
+        }
+      }, 5000);
+    };
+
+    if (typeof EventSource === "undefined") {
+      txt.textContent = "Poll Sync";
+      startFallbackPoll();
+      return;
+    }
+
+    const es = new EventSource("/api/events");
+    es.addEventListener("ready", (ev) => {
+      pill.classList.add("connected");
+      txt.textContent = "Live Sync";
+      if (pollFallbackTimer) { clearInterval(pollFallbackTimer); pollFallbackTimer = null; }
+      try {
+        const d = JSON.parse(ev.data || "{}");
+        if (d.latest_snapshot) knownSnapIds.add(d.latest_snapshot.id);
+        updateAutoAbQueueUi(d.ab_eligible_count ?? 0);
+      } catch (_) {}
+    });
+    es.addEventListener("workspace", (ev) => {
+      try {
+        handleWorkspaceUpdate(JSON.parse(ev.data || "{}"));
+      } catch (_) {}
+    });
+    es.onerror = () => {
+      pill.classList.remove("connected");
+      txt.textContent = "Syncing…";
+      startFallbackPoll();
+    };
+  }
+
+  refreshSnapshots().then((list) => {
+    (list || []).forEach((s) => knownSnapIds.add(s.id));
+    connectLiveEvents();
+  });
 })();

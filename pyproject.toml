@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dropcheck"
-version = "0.4.0"
+version = "0.5.0"
 description = "Truth-tested acoustic forensics, blind A/B listening studio, and release QC for electronic music producers."
 readme = "README.md"
 license = { text = "MIT" }
@@ -43,6 +43,11 @@ dev = [
 
 [project.scripts]
 dropcheck = "dropcheck.cli.main:app"
+
+[project.urls]
+Homepage = "https://github.com/burner-of-the-coal/dropcheck"
+Repository = "https://github.com/burner-of-the-coal/dropcheck"
+Issues = "https://github.com/burner-of-the-coal/dropcheck/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dropcheck"]

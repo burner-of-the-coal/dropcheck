@@ -87,6 +87,75 @@ body {
   border-radius: 999px;
 }
 
+.pill-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+.pill-sync .sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.pill-sync.connected {
+  color: var(--cyan);
+  border-color: rgba(56, 189, 248, 0.38);
+  background: rgba(56, 189, 248, 0.08);
+}
+.pill-sync.connected .sync-dot {
+  background: var(--green);
+  box-shadow: 0 0 6px var(--green);
+}
+
+.auto-queue-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 13px 16px;
+  background: linear-gradient(135deg, rgba(17, 22, 34, 0.98), rgba(14, 24, 38, 0.96));
+  border-color: rgba(56, 189, 248, 0.32);
+}
+.auto-queue-title { font-weight: 700; font-size: 0.92rem; display: flex; align-items: center; gap: 8px; }
+.auto-queue-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.auto-chk { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); cursor: pointer; user-select: none; }
+.auto-chk input { width: auto; accent-color: var(--cyan); }
+
+.btn-mentor {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  padding: 5px 11px;
+  border-color: var(--border-hi);
+  color: #cbd5e1;
+}
+.btn-mentor:hover { border-color: var(--cyan); color: var(--cyan); }
+.btn-mentor.copied { border-color: var(--green); color: var(--green); }
+
+.live-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 60;
+  max-width: min(440px, 92vw);
+  background: #101725;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  border-radius: 12px;
+  padding: 12px 14px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+}
+.live-toast-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 0.86rem; font-weight: 700; }
+.live-toast-body { font-size: 0.8rem; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+.live-toast-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+
 .container { max-width: 1180px; margin: 20px auto; padding: 0 18px 48px; }
 .panel { display: none; }
 .panel.active { display: block; }

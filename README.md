@@ -1,5 +1,9 @@
 # dropcheck
 
+[![CI](https://github.com/burner-of-the-coal/dropcheck/actions/workflows/ci.yml/badge.svg)](https://github.com/burner-of-the-coal/dropcheck/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
+[![License: MIT](https://img.shields.io/badge/license-MIT-10b981.svg)](LICENSE)
+
 **Measure & audition Kick+Bass phase cancellation live — and compare mixes in a Click-Free Blind A/B Listening Room.**
 
 100% local, DAW-agnostic acoustic forensics for 4-on-the-floor electronic music producers (Psytrance, Techno, Trance, House). Zero cloud uploads, zero invented AI "genre curves", zero paid plugin dependencies. Works on WAV/FLAC/MP3/AIFF bounces from Ableton, FL Studio, Logic, Bitwig, or Reaper.
@@ -24,8 +28,10 @@ Drop **one** stereo WAV/FLAC/MP3 with zero required settings:
 - **Live background lossy codec round-trips:** Tests real **AAC 256k** (Apple Music / YouTube / Spotify Web), **Ogg Vorbis 160k** (Spotify Desktop / Mobile), and **Opus 160k** (YouTube) post-decode True Peaks in parallel while you read your core results, with instant `ffmpeg` cancellation if you stop early.
 - **Honest engineering guidelines:** `-1.0 dBTP` (streaming) and `-0.5 dBTP` (club/DJ WAV) are framed honestly as mastering headroom guidelines to prevent DAC and lossy-encoder inter-sample clipping — not official distributor or CDJ upload rejection rules.
 
-### 4. Deep Stem Audit & Persistent Bounce History (`dropcheck audit` / `dropcheck diff` / Studio Tab 4)
+### 4. Deep Stem Audit, Persistent Bounce History & Black-Box Bounce Watch (`dropcheck audit` / `dropcheck watch` / Studio Tab 4)
 - Per-stem `20–150 Hz` Parseval sub-rumble check (recognizes `808`, `rumble`, `reese`, `stabs`, etc., plus clickable role overrides in the UI), **Worst Peak Blame** visual bars, lag-aligned master dynamics (explicitly labeled as approximate when comparing stem sum → master without a separate premaster), and **disk-persisted bounce regression diffs** (`v13 → v14` survives restarting the app).
+- **Black-Box Bounce Gateway (`dropcheck watch <folder>`, `dropcheck audit --save-workspace`, `POST /api/ingest`):** Drop any DAW export (Ableton `Cmd+Shift+R`, Reaper render, or external audio pipeline) into a watched folder. Debounced file-stability + WAV header checks guarantee half-written files are never read; each finished bounce is auto-audited, diffed against the previous bounce (`v14 → v15`), pushed live to an open Studio tab over SSE, and ready for one-click (or automatic) **Zero-Spoiler Auto-Blind-A/B Queueing** in Tab 2.
+- **Zero-Bloat "Copy for AI Mentor" Button:** Copy verified DSP measurements (basenames only, never full local paths) plus a concise hardware-synth / real-world analogy mentoring prompt from Tab 1, Tab 3, or Tab 4 to paste into Claude or ChatGPT — zero API keys or LLM bloat inside `dropcheck`.
 
 > **Core philosophy:** Measurements catch physical defects and eliminate loudness/sighted bias — they never invent fake "AI target curves" or replace your ears for musicality. See [docs/physics-cheatsheet.md](docs/physics-cheatsheet.md).
 
@@ -35,8 +41,13 @@ Requires Python 3.11+ and `ffmpeg` on `PATH` (`brew install ffmpeg` on macOS, `a
 
 ```bash
 # Clone & run locally (works today before PyPI publication)
+git clone https://github.com/burner-of-the-coal/dropcheck.git && cd dropcheck
 uv sync --all-extras
 uv run dropcheck ui          # Launches http://127.0.0.1:8765 (localhost-only, Host/Origin guarded)
+
+# Live zero-drag DAW bounce loop (optional 2nd terminal):
+uv run dropcheck watch ~/Bounces --profile club
+# Export from any DAW -> auto-audit + regression diff -> live SSE toast -> one-click Blind A/B in Tab 2
 
 # Once published to PyPI (no clone needed):
 # uvx dropcheck ui
@@ -46,7 +57,7 @@ uv run dropcheck ui          # Launches http://127.0.0.1:8765 (localhost-only, H
 uv run dropcheck kb kick.wav bass.wav --key Gm --bass-style rolling_16th
 uv run dropcheck ab create mix_v13.wav mix_v14.wav ref.flac --out ./blind_pack
 uv run dropcheck release master.wav --target distrokid
-uv run dropcheck audit --stems ./stems/ --master master.wav --refs ./refs/
+uv run dropcheck audit --stems ./stems/ --master master.wav --refs ./refs/ --save-workspace
 uv run dropcheck grid 138.0
 ```
 
