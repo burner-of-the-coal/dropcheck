@@ -26,11 +26,12 @@ Hard-won, empirically verified DSP principles behind `dropcheck`—applicable to
   - **Low-end authority:** band-limit (`HPF + LPF`) and mono-tighten low-mid Sides (`< 250–320 Hz`) on supporting layers so Kick+Bass own weight and punch.
   - **Wild / distorted focal lead:** keep background arps/pads softer, wider, and band-limited so two elements never fight on the same spotlight axis.
 
-## 5. Why `-0.5 dBTP` Club Masters Clip on DistroKid / Spotify
-- Lossless WAVs at `-0.5 dBTP` are safe on Pioneer CDJs—but lossy psychoacoustic encoders (**AAC 256k** on Apple Music/YouTube and **Opus 160k** on Spotify/YouTube) introduce **`+0.8 to +1.4 dB`** of inter-sample peak overshoot on dense electronic drops!
-- Export **two dedicated masters** from the exact same verified mix:
+## 5. Streaming (`-1.0 dBTP`) vs. Club WAV (`-0.5 dBTP`) Headroom Guidelines
+- `-1.0 dBTP` and `-0.5 dBTP` are **mastering engineering headroom guidelines**, not official distributor or CDJ upload rejection rules.
+- Lossless Club WAVs at `-0.5 dBTP` leave comfortable reconstruction headroom for Pioneer CDJ / club DACs — but lossy psychoacoustic encoders (**AAC 256k** on Apple Music / YouTube / Spotify Web, **Ogg Vorbis 160k/320k** on Spotify Desktop / Mobile, and **Opus 160k** on YouTube) routinely add **`+0.8 to +1.7 dB`** of inter-sample peak overshoot on dense electronic drops!
+- Export **two dedicated masters** from the exact same verified mix when you want zero codec clipping on streaming AND full punch in the club:
   - **Club / DJ WAV:** `TP <= -0.5 dBTP` (`dropcheck release master.wav --target club`)
-  - **DistroKid / Streaming WAV:** `TP <= -1.0..-1.2 dBTP` (`dropcheck release master.wav --target distrokid` — verifies real AAC 256k & Opus 160k round-trip peaks stay `<= 0.0 dBTP`!).
+  - **Streaming Master WAV:** `TP <= -1.0..-1.2 dBTP` (`dropcheck release master.wav --target distrokid` — verifies real AAC 256k, Ogg Vorbis 160k, and Opus 160k round-trip peaks stay `<= 0.0 dBTP`).
 
 ## 6. Never Trust Sighted or Unmatched A/Bs
 - Even `+0.4 dB` louder sounds "punchier and clearer" to human ears, and seeing the commercial artist's name biases every judgment.

@@ -89,6 +89,68 @@ def test_blind_ab_session_roundtrip_and_dna_mining(tmp_path):
     assert dna["n_liked"] == 2 and dna["n_vetoed"] == 2
     # Blind winners had significantly stronger kick-over-bass punch (K0/B23)!
     assert dna["scalar_deltas"]["k0_over_b23_db"]["liked_minus_vetoed"] > 4.0
+    # Plain-English DNA labels exist for UI display
+    assert len(dna["plain_deltas"]) >= 4
+    assert any("Kick Punch" in p["label"] for p in dna["plain_deltas"])
+
+
+def test_blind_ab_per_track_auto_bpm(tmp_path):
+    def _pulse(bpm: float) -> np.ndarray:
+        spb = 60.0 * SR / bpm
+        n = int(round(20 * spb))
+        y = np.zeros(n, dtype=np.float64)
+        for bi in range(20):
+            s0 = int(round(bi * spb))
+            spb_i = int(round(spb))
+            t = np.arange(spb_i, dtype=np.float64) / SR
+            k = 0.5 * np.exp(-t / 0.002) * np.sin(2 * math.pi * 3500 * t) + 0.55 * np.where(t < 0.08, np.exp(-t / 0.04), 0.0) * np.sin(2 * math.pi * 60 * t)
+            e = min(n, s0 + spb_i)
+            y[s0:e] += k[:e - s0]
+        return np.column_stack([y, y])
+
+    p128 = tmp_path / "house_128.wav"
+    p142 = tmp_path / "psy_142.wav"
+    write_pcm24_wav(p128, _pulse(128.0), sr=SR)
+    write_pcm24_wav(p142, _pulse(142.0), sr=SR)
+    out = tmp_path / "multi_bpm_ab"
+    create_blind_session([("house_128", p128, None), ("psy_142", p142, None)], out_dir=out, clip_bars=4, seed=9, sr=SR)
+    rev = reveal_blind_session(out)
+    by_name = {r["source_label"]: r["bpm"] for r in rev["revealed"]}
+    assert abs(by_name["house_128"] - 128.0) <= 0.6
+    assert abs(by_name["psy_142"] - 142.0) <= 0.6
+
+
+def test_linear115_headroom_safe_no_hard_clipping(tmp_path):
+    # Dynamic spiky premaster (PLR > 16 dB) + dense master: linear115 must trim BOTH uniformly, zero clipping!
+    n = 4 * SR
+    t = np.arange(n, dtype=np.float64) / SR
+    spiky = 0.04 * np.sin(2.0 * math.pi * 100.0 * t)
+    for idx in range(SR // 2, n - SR // 2, SR // 2):
+        spiky[idx:idx + 60] += 0.45 * np.hanning(60)
+    dense = 0.25 * np.sin(2.0 * math.pi * 100.0 * t)
+
+    p_dyn = tmp_path / "dynamic_premaster.wav"
+    p_mst = tmp_path / "dense_master.wav"
+    write_pcm24_wav(p_dyn, np.column_stack([spiky, spiky]), sr=SR)
+    write_pcm24_wav(p_mst, np.column_stack([dense, dense]), sr=SR)
+
+    out = tmp_path / "headroom_ab"
+    res = create_blind_session(
+        [("dyn", p_dyn, 128.0), ("mst", p_mst, 128.0)],
+        out_dir=out, mode="linear115", clip_bars=2, seed=4, sr=SR, write_scan_wav=False,
+    )
+    assert res["headroom_trim_db"] < -1.0
+    assert res["scan_wav"] is None
+    # Verify actual written WAVs never clip and share identical loudness!
+    from dropcheck.core.io import load_audio
+    wavs = sorted(out.glob("0*_*.wav"))
+    assert len(wavs) == 2
+    lufs_vals = []
+    for w in wavs:
+        arr = load_audio(w, sr=SR)
+        assert float(np.max(np.abs(arr))) <= 0.99  # zero hard clipping!
+        lufs_vals.append(bs1770_lufs(arr, sr=SR))
+    assert abs(lufs_vals[0] - lufs_vals[1]) < 0.25
 
 
 def test_diff_audits_detects_improvements_and_regressions():

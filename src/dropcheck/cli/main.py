@@ -113,15 +113,19 @@ def grid(bpm: float = typer.Argument(..., help="Track tempo in BPM (e.g. 142.0)"
 def kb(
     kick: Path = typer.Argument(..., help="Solo kick WAV/FLAC"),
     bass: Path = typer.Argument(..., help="Solo bass WAV/FLAC"),
-    bpm: float = typer.Option(..., "--bpm", help="Track BPM"),
-    key: Optional[str] = typer.Option(None, "--key", help="Root bass note or Hz (e.g. G1, F#1, 49.0); auto-detected if omitted"),
+    bpm: Optional[float] = typer.Option(None, "--bpm", help="Track BPM (auto-detected if omitted)"),
+    key: Optional[str] = typer.Option(None, "--key", help="Root bass key or Hz (e.g. Gm, G1, 49.0); auto-detected if omitted"),
+    bass_style: str = typer.Option("rolling_16th", "--bass-style", help="Bass timing: rolling_16th | offbeat_8th | sustained_sub"),
     drop_bar: Optional[int] = typer.Option(None, "--drop-bar", help="1-based bar to start analysis window"),
     drop_bars: int = typer.Option(8, "--drop-bars", help="Number of bars in drop window"),
     refs: Optional[Path] = typer.Option(None, "--refs", help="Optional folder of commercial reference tracks"),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Write JSON output to path (or '-' for stdout)"),
 ) -> None:
     """Analyze Kick + Bass phase handoff, sub-stereo integrity, and punch against references."""
-    report = run_kb_check(kick, bass, bpm=bpm, key=key, drop_bar=drop_bar, drop_bars=drop_bars, refs_dir=refs)
+    report = run_kb_check(
+        kick, bass, bpm=bpm, key=key, bass_style=bass_style,
+        drop_bar=drop_bar, drop_bars=drop_bars, refs_dir=refs,
+    )
     if str(json_out) == "-":
         _emit_json(report, json_out)
         return
@@ -141,14 +145,14 @@ def audit(
     stems: Optional[Path] = typer.Option(None, "--stems", help="Folder containing exported track stems"),
     master: Optional[Path] = typer.Option(None, "--master", help="Mastered stereo WAV/FLAC"),
     premaster: Optional[Path] = typer.Option(None, "--premaster", help="Optional pre-limiter bounce WAV/FLAC"),
-    bpm: float = typer.Option(..., "--bpm", help="Track BPM"),
-    key: Optional[str] = typer.Option(None, "--key", help="Root bass note or Hz (auto-detected if omitted)"),
+    bpm: Optional[float] = typer.Option(None, "--bpm", help="Track BPM (auto-detected if omitted)"),
+    key: Optional[str] = typer.Option(None, "--key", help="Root bass key or Hz (e.g. Gm, G1; auto-detected if omitted)"),
     kick_name: Optional[str] = typer.Option(None, "--kick-name", help="Explicit kick stem filename (without extension)"),
     bass_name: Optional[str] = typer.Option(None, "--bass-name", help="Explicit bass stem filename (without extension)"),
     drop_bar: Optional[int] = typer.Option(None, "--drop-bar", help="1-based bar to start drop audit window"),
     drop_bars: int = typer.Option(8, "--drop-bars", help="Bars in drop audit window"),
     refs: Optional[Path] = typer.Option(None, "--refs", help="Optional folder of commercial reference tracks"),
-    profile: str = typer.Option("club", "--profile", help="Target profile: 'club' (-0.5 dBTP) or 'distrokid' (-1.0 dBTP)"),
+    profile: str = typer.Option("club", "--profile", help="True Peak engineering guideline: 'club' (-0.5 dBTP) or 'distrokid' (-1.0 dBTP streaming)"),
     limiter_gain: Optional[float] = typer.Option(None, "--limiter-gain", help="Exact limiter input gain (dB) if known; auto-estimated if omitted"),
     limiter_ceiling: float = typer.Option(0.0, "--limiter-ceiling", help="Limiter output ceiling (dB), e.g. -0.5"),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Write full JSON report to path (or '-' for stdout)"),
@@ -177,9 +181,11 @@ def audit(
     if report.get("limiter_gr"):
         g = report["limiter_gr"]
         est = " (auto-est)" if g["gain_estimated"] else ""
+        is_approx = g.get("source") == "stem_sum_approx"
+        gr_hdr = "Master Bus Dynamics (Approx., Stems -> Master)" if is_approx else "Limiter GR"
         console.print(
-            f"[bold]Limiter GR:[/bold] Peak GR = {g['peak_gr_db']:.2f} dB (4x TP: {g['true_peak_gr_db']:.2f} dB)  |  "
-            f"RMS GR = {g['rms_gr_db']:.2f} dB  |  1ms 99p = {g['gr_1ms_99p_db']:.2f} dB  |  "
+            f"[bold]{gr_hdr}:[/bold] Peak = {g['peak_gr_db']:.2f} dB (4x TP: {g['true_peak_gr_db']:.2f} dB)  |  "
+            f"RMS = {g['rms_gr_db']:.2f} dB  |  1ms 99p = {g['gr_1ms_99p_db']:.2f} dB  |  "
             f"Gain = {g['effective_gain_db']:+.2f} dB{est}  |  Lag = {g['lag_samples']} smp"
         )
 
@@ -258,11 +264,11 @@ def diff(
 @app.command()
 def release(
     master: Path = typer.Argument(..., help="Final master WAV/FLAC to verify before release"),
-    target: str = typer.Option("distrokid", "--target", help="Release profile: 'distrokid' (-1.0 dBTP + AAC/Opus check) or 'club' (-0.5 dBTP)"),
-    no_codecs: bool = typer.Option(False, "--no-codecs", help="Skip AAC/Opus lossy transcode round-trip checks"),
+    target: str = typer.Option("distrokid", "--target", help="Guideline profile: 'distrokid' (-1.0 dBTP streaming + AAC/Vorbis/Opus check) or 'club' (-0.5 dBTP lossless WAV)"),
+    no_codecs: bool = typer.Option(False, "--no-codecs", help="Skip AAC/Vorbis/Opus lossy transcode round-trip checks"),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Write JSON report to path (or '-' for stdout)"),
 ) -> None:
-    """Verify final master for DistroKid/streaming (-1.0 dBTP + AAC/Opus clip check) or Club (-0.5 dBTP)."""
+    """Verify master against Streaming (-1.0 dBTP + AAC/Vorbis/Opus check) or Club (-0.5 dBTP) engineering guidelines."""
     res = check_release_readiness(master, target=target, check_codecs=not no_codecs)
     if str(json_out) == "-":
         _emit_json(res, json_out)
@@ -270,13 +276,15 @@ def release(
     e = res["ebur128"]
     c = res["codec_roundtrip_tp_dbtp"]
     sn = res["streaming_normalization"]
+    sub100 = res.get("sub_stereo_20_100") or {}
     badge = "[bold green]PASS[/bold green]" if res["passed"] else "[bold red]FAIL[/bold red]"
+    target_lbl = "STREAMING" if target == "distrokid" else "CLUB WAV"
     console.print(Panel(
-        f"Overall ({target.upper()}): {badge}\n"
-        f"EBU R128: I = {e['lufs']:.2f} LUFS  |  TP = {e['true_peak_db']:+.2f} dBTP (limit <= {res['tp_ceiling_dbtp']:.1f})  |  LRA = {e['lra']:.1f} LU\n"
-        f"Lossy Codec Round-Trip TP: AAC 256k = {c['aac_256k']} dBTP  |  Opus 160k = {c['opus_160k']} dBTP\n"
+        f"Overall ({target_lbl}): {badge}\n"
+        f"EBU R128: I = {e['lufs']:.2f} LUFS  |  TP = {e['true_peak_db']:+.2f} dBTP (guideline <= {res['tp_ceiling_dbtp']:.1f})  |  LRA = {e['lra']:.1f} LU\n"
+        f"Lossy Round-Trip TP: AAC 256k = {c.get('aac_256k')} dBTP  |  Vorbis 160k = {c.get('vorbis_160k')} dBTP  |  Opus 160k = {c.get('opus_160k')} dBTP\n"
         f"Streaming Norm Estimate: Spotify {sn['spotify_gain_db']:+.1f} dB  |  Apple {sn['apple_music_gain_db']:+.1f} dB  |  YouTube {sn['youtube_gain_db']:+.1f} dB\n"
-        f"Clipped Samples: {res['clipped_samples']}  |  Outro Last-2s RMS: {res['outro_last2s_rms_dbfs']:+.1f} dBFS  |  Sub S/M: {res['sub_stereo_20_150'].get('side_to_mid_db')} dB",
+        f"Clipped Samples: {res['clipped_samples']}  |  20-100 Hz Mono Loss: {sub100.get('mono_loss_db')} dB (S/M {sub100.get('side_to_mid_db')} dB)  |  Ending: {(res.get('outro_exit') or {}).get('reason', '-')}",
         title=f"Release QC — {master.name}",
     ))
     tbl = Table(title="Release Gates")
@@ -292,13 +300,13 @@ def release(
 def ab_create(
     inputs: list[Path] = typer.Argument(..., help="Audio files or folders to shuffle into a blind A/B pack"),
     out: Path = typer.Option(..., "--out", help="Output folder for anonymous A/B/C WAVs + scan file"),
-    bpm: float = typer.Option(142.0, "--bpm", help="Default BPM for beat-aligned active-drop slicing"),
+    bpm: Optional[float] = typer.Option(None, "--bpm", help="Optional fixed BPM (auto-detected per track if omitted)"),
     mode: str = typer.Option("linear115", "--mode", help="'linear115' (pure linear -11.5 LUFS) or 'drop7' (-7.0 LUFS TP-guarded)"),
     clip_bars: int = typer.Option(8, "--clip-bars", help="Bars per excerpt"),
     seed: Optional[int] = typer.Option(None, "--seed", help="Optional RNG seed for reproducible shuffling"),
 ) -> None:
     """Generate a shuffled, pure-linear loudness-matched blind A/B listening pack."""
-    tracks: list[tuple[str, Path, float]] = []
+    tracks: list[tuple[str, Path, float | None]] = []
     for p in inputs:
         if p.is_dir():
             for fp in sorted(x for x in p.iterdir() if x.is_file() and x.suffix.lower() in AUDIO_EXTS):
@@ -362,22 +370,26 @@ def ui(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host (default localhost only)"),
     port: int = typer.Option(8765, "--port", help="Bind port"),
     no_browser: bool = typer.Option(False, "--no-browser", help="Do not auto-open browser tab"),
+    workspace: Optional[Path] = typer.Option(
+        None, "--workspace", help="Directory for persistent bounce snapshots (default: ~/.dropcheck/studio_workspace)"
+    ),
 ) -> None:
     """Launch the 100% local dropcheck Studio UI & Blind A/B Listening Room in your browser."""
-    try:
-        import uvicorn
-        from dropcheck.web.app import create_app
-    except ImportError as exc:
-        console.print(
-            "[bold red]UI extras not installed.[/bold red] Run: [cyan]uv sync --extra ui[/cyan] "
-            "or [cyan]pip install 'dropcheck[ui]'[/cyan]"
-        )
-        raise typer.Exit(code=1) from exc
+    import uvicorn
+    from dropcheck.web.app import create_app
 
+    if host.strip() in ("0.0.0.0", "::", "[::]"):
+        console.print(
+            "[bold red]Refusing wildcard bind host.[/bold red] dropcheck Studio accepts local file paths and is "
+            "designed strictly for localhost (`127.0.0.1`, `localhost`, or `::1`)."
+        )
+        raise typer.Exit(code=2)
+
+    ws_dir = (workspace.expanduser() if workspace else (Path.home() / ".dropcheck" / "studio_workspace"))
     url = f"http://{host}:{port}"
     console.print(Panel(
         f"Starting local dropcheck Studio at [bold cyan]{url}[/bold cyan]\n"
-        f"[dim]100% local processing · Zero cloud uploads · Press Ctrl+C to stop[/dim]",
+        f"[dim]100% local · Zero cloud uploads · Bounce history saved in {ws_dir} · Ctrl+C to stop[/dim]",
         title="dropcheck Studio",
     ))
     if not no_browser:
@@ -391,7 +403,10 @@ def ui(
 
         threading.Thread(target=_open, daemon=True).start()
 
-    uvicorn.run(create_app(), host=host, port=port, log_level="warning")
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    if host not in allowed:
+        allowed.add(host)
+    uvicorn.run(create_app(workspace_dir=ws_dir, allowed_hosts=allowed), host=host, port=port, log_level="warning")
 
 
 @app.command()

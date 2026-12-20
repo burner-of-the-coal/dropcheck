@@ -80,3 +80,34 @@ def test_analyze_stems_clipping_null_and_roles(tmp_path):
     # Planted +1.5 dB routing mismatch fails null check loudly
     rep_bad = analyze_stems({"01_kick": k, "02_bass": b, "04_leads": lead}, sr=SR, premaster_lr=pre_rt * 1.19)
     assert rep_bad["stem_sum_null_db"] > -20.0
+
+
+def test_stem_role_classifier_edge_cases_and_overrides():
+    # Mainstream club bass stem names must be recognized as bass (not flagged for sub-leak!)
+    assert classify_stem_role("808") == "bass"
+    assert classify_stem_role("808_Glide") == "bass"
+    assert classify_stem_role("Rumble_Bus") == "bass"
+    assert classify_stem_role("Reese_Layer") == "bass"
+    assert classify_stem_role("Sub1") == "bass"
+    assert classify_stem_role("Kick_808") == "kick"
+
+    # Former substring false-positive traps ('bs' in stabs/absynth, 'sub' in subtle, 'bd' in subdivision)
+    assert classify_stem_role("Stabs_Main") == "leads"
+    assert classify_stem_role("Absynth_Arp") == "leads"
+    assert classify_stem_role("Subtle_Pad") == "fx"
+    assert classify_stem_role("Subdivision_Lead") == "leads"
+
+    # Explicit role_overrides lets users reclassify ambiguous stems like 'Audio_1'
+    t = np.arange(SR, dtype=np.float64) / SR
+    k = np.column_stack([0.4 * np.sin(2 * math.pi * 55 * t)] * 2)
+    mystery_sub = np.column_stack([0.35 * np.sin(2 * math.pi * 49 * t)] * 2)
+    rep_default = analyze_stems({"01_kick": k, "Audio_1": mystery_sub}, sr=SR)
+    row_def = next(s for s in rep_default["stems"] if s["name"] == "Audio_1")
+    assert row_def["role"] == "other"
+    assert row_def["sub_leak_db"] is not None
+
+    rep_over = analyze_stems({"01_kick": k, "Audio_1": mystery_sub}, sr=SR, role_overrides={"Audio_1": "bass"})
+    row_ov = next(s for s in rep_over["stems"] if s["name"] == "Audio_1")
+    assert row_ov["role"] == "bass"
+    assert row_ov["sub_leak_db"] is None
+    assert "Audio_1" in rep_over["bass_stems"]

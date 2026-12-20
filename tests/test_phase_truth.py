@@ -7,11 +7,12 @@ import math
 import numpy as np
 import pytest
 
-from dropcheck.core.beatgrid import hz_to_note, note_to_hz
+from dropcheck.core.beatgrid import estimate_bpm, estimate_f0_hz, hz_to_note, note_to_hz
 from dropcheck.core.phase import (
     analyze_kb_phase,
     handoff_phase_deg,
     kb_cancellation_db,
+    render_kb_preview_buffers,
     stereo_sub,
 )
 
@@ -74,8 +75,36 @@ def test_note_parsing_roundtrip():
     assert abs(note_to_hz("G1") - 49.00) < 0.02
     assert abs(note_to_hz("A4") - 440.0) < 1e-6
     assert abs(note_to_hz("49.0") - 49.0) < 1e-6
+    assert abs(note_to_hz("49 Hz") - 49.0) < 1e-6
+    # Human key inputs without octave default to sub-bass octave 1
+    assert abs(note_to_hz("G") - 49.00) < 0.02
+    assert abs(note_to_hz("Gm") - 49.00) < 0.02
+    assert abs(note_to_hz("G minor") - 49.00) < 0.02
+    assert abs(note_to_hz("F# minor") - 46.25) < 0.05
+    assert abs(note_to_hz("Bb") - 58.27) < 0.05
+    assert abs(note_to_hz("Eb min") - 38.89) < 0.05
     assert hz_to_note(49.0) == "G1"
     assert hz_to_note(58.27) == "Bb1"
+
+
+@pytest.mark.parametrize("true_bpm", [124.0, 128.0, 138.0, 142.0])
+def test_estimate_bpm_recovers_four_on_the_floor_tempo(true_bpm: float):
+    k, b = _synth_kb_beats(bpm=true_bpm, n_beats=24, chirp=True)
+    got = estimate_bpm(k + b, sr=SR)
+    assert got is not None
+    assert abs(got - true_bpm) <= 0.6
+
+
+def test_kb_preview_buffers_improve_out_of_phase_sum():
+    # Plant a 150-degree cancellation error; preview 'fixed' sum must have dramatically higher low-end energy
+    k, b = _synth_kb_beats(bpm=140.0, n_beats=12, phase_deg_per_beat=[150.0] * 12, chirp=False)
+    diag = analyze_kb_phase(k, b, bpm=140.0, sr=SR, f0_hz=49.0, bass_style="rolling_16th", track_per_beat_f0=False)
+    assert diag.status == "FAIL"
+    bufs = render_kb_preview_buffers(k, b, bpm=140.0, fix_nudge_ms=diag.fix_nudge_ms, sr=SR, n_bars=2)
+    assert set(bufs.keys()) == {"original", "fixed", "kick", "bass"}
+    e_orig = float(np.mean(bufs["original"] ** 2))
+    e_fix = float(np.mean(bufs["fixed"] ** 2))
+    assert e_fix > e_orig * 1.15
 
 
 @pytest.mark.parametrize("angle", [0.0, 45.0, -90.0, 135.0, 180.0])
@@ -153,3 +182,56 @@ def test_stereo_sub_states():
 
     sil = stereo_sub(np.zeros((SR, 2)), SR)
     assert sil["corr"] is None and sil["side_to_mid_db"] is None
+
+
+def test_rolling16_comb_immune_auto_key_detection():
+    # Reproduce real psytrance RAND=0 rolling-16th sawtooth at 142 BPM in G1 (49.00 Hz) with downward LPF sweep:
+    # whole-clip FFT snaps to 5 * f_16th = 47.33 Hz (F#1), while settled-tail rolling-16th estimator recovers G1!
+    from scipy.signal import butter, sosfilt
+
+    bpm = 142.0
+    spb = 60.0 * SR / bpm
+    t16 = spb / 4.0
+    f0_true = 49.00  # G1
+    n_beats = 16
+    n = int(round((n_beats + 1) * spb))
+    k = np.zeros(n, dtype=np.float64)
+    b = np.zeros(n, dtype=np.float64)
+    for bi in range(n_beats):
+        s0 = int(round(bi * spb))
+        spb_i = int(round(spb))
+        tk = np.arange(spb_i, dtype=np.float64) / SR
+        e = min(n, s0 + spb_i)
+        click = 0.5 * np.exp(-tk / 0.0015) * np.sin(2.0 * math.pi * 3500.0 * tk)
+        body = 0.5 * np.where(tk < 0.20, np.exp(-np.maximum(0.0, tk - 0.08) / 0.06), 0.0) * np.cos(2.0 * math.pi * f0_true * tk)
+        k[s0:e] += (click + body)[:e - s0]
+
+        for ni in (1, 2, 3):
+            ns = s0 + int(round(ni * t16))
+            nl = int(round(t16))
+            if ns + nl > n:
+                continue
+            tb = np.arange(nl, dtype=np.float64) / SR
+            saw = sum((((-1) ** (h + 1)) / h) * np.sin(2.0 * math.pi * h * f0_true * tb) for h in range(1, 22))
+            y = np.zeros(nl, dtype=np.float64)
+            zi = None
+            for i in range(0, nl, 64):
+                fc = 175.0 + (3300.0 - 175.0) * math.exp(-(i / SR) / 0.015)
+                sos = butter(4, min(fc, 0.45 * SR), btype="lowpass", fs=SR, output="sos")
+                if zi is None:
+                    zi = np.zeros((sos.shape[0], 2))
+                y[i:i + 64], zi = sosfilt(sos, saw[i:i + 64], zi=zi)
+            fade = int(0.005 * SR)
+            y[-fade:] *= np.linspace(1.0, 0.0, fade)
+            b[ns:ns + nl] += 0.4 * y
+
+    whole_f0 = estimate_f0_hz(b, sr=SR)
+    assert whole_f0 is not None and hz_to_note(whole_f0) == "F#1"  # confirms comb bug on naive FFT
+
+    diag = analyze_kb_phase(
+        np.column_stack([k, k]), np.column_stack([b, b]),
+        bpm=bpm, sr=SR, f0_hz=None, bass_style="rolling_16th",
+    )
+    assert diag.key_detected is True
+    assert diag.primary_note == "G1"
+    assert abs(diag.primary_f0_hz - 49.0) < 1.2

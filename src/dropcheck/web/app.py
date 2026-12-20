@@ -1,28 +1,87 @@
-"""Localhost-only FastAPI backend for dropcheck Studio UI & Blind A/B Listening Room."""
+"""Localhost-only FastAPI backend for dropcheck Studio UI: non-blocking jobs, live progress & persistence."""
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from dropcheck import __version__
 from dropcheck.core.beatgrid import tempo_grid_ms
 from dropcheck.core.blind_ab import create_blind_session, reveal_blind_session
+from dropcheck.core.cancel import CancelToken, JobCancelledError, bind_cancel_token
 from dropcheck.core.diff import diff_audits
+from dropcheck.core.io import DEFAULT_SR, write_pcm24_wav
 from dropcheck.core.master_qc import check_release_readiness
-from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit
+from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit, run_quick_master_check
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_MAX_PREVIEW_SESSIONS = 6
+_MAX_AB_SESSIONS = 6
+_MAX_JOB_HISTORY = 32
+_EPHEMERAL_PREFIXES = ("quick_", "kb_", "kbp_", "audit_", "rel_", "ab_")
+_DEFAULT_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _parse_host_header(raw: str | None) -> tuple[str, int | None]:
+    """Parse an HTTP `Host` header into `(lowercase_hostname, optional_port)` without URL tricks."""
+    if not raw:
+        return "", None
+    s = raw.strip()
+    if not s or any(ch in s for ch in (" ", "\t", "/", "\\", "@")):
+        return "", None
+    if s.startswith("["):
+        end = s.find("]")
+        if end < 0:
+            return "", None
+        host = s[1:end].lower()
+        rest = s[end + 1:]
+        if not rest:
+            return host, None
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return "", None
+    if ":" in s:
+        h, p = s.rsplit(":", 1)
+        if not h or not p.isdigit():
+            return "", None
+        return h.lower(), int(p)
+    return s.lower(), None
+
+
+def _is_allowed_origin_url(raw_url: str, allowed_hosts: set[str], req_port: int | None) -> bool:
+    s = raw_url.strip()
+    if not s or s.lower() == "null":
+        return False
+    try:
+        parsed = urlparse(s)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in allowed_hosts:
+        return False
+    if req_port is not None:
+        eff_port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        if eff_port != req_port:
+            return False
+    return True
 
 
 class DiffPayload(BaseModel):
@@ -41,9 +100,25 @@ class RevealPayload(BaseModel):
     verdicts: dict[str, VerdictItem] = {}
 
 
-def _save_upload(upload: UploadFile, dst_dir: Path, fallback_name: str) -> Path:
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace NaN/Inf/-Inf floats with None so Starlette JSONResponse never HTTP-500s."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _save_upload_sync(upload: UploadFile, dst_dir: Path, fallback_name: str) -> Path:
     safe_name = Path(upload.filename or fallback_name).name
     dst = dst_dir / safe_name
+    if dst.exists():
+        dst = dst_dir / f"{dst.stem}_{uuid.uuid4().hex[:4]}{dst.suffix}"
+    upload.file.seek(0)
     with dst.open("wb") as f:
         shutil.copyfileobj(upload.file, f)
     return dst
@@ -58,18 +133,240 @@ def _resolve_optional_path(raw: str | None) -> Path | None:
     return p
 
 
-def create_app(workspace_dir: Path | None = None) -> FastAPI:
-    """Create a self-contained localhost FastAPI app with isolated temp session storage."""
+def _parse_optional_float(raw: str | float | None) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw).strip()
+    if not s or s.lower() == "auto":
+        return None
+    try:
+        return float(s)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Expected a number (or blank for auto), got {raw!r}") from exc
+
+
+def _parse_optional_int(raw: str | int | None) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    s = str(raw).strip()
+    if not s or s.lower() == "auto":
+        return None
+    try:
+        return int(s)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Expected an integer (or blank for auto), got {raw!r}") from exc
+
+
+def _load_snapshots_disk(store_file: Path) -> dict[str, dict]:
+    if not store_file.exists():
+        return {}
+    try:
+        raw = json.loads(store_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _save_snapshots_disk(store_file: Path, snapshots: dict[str, dict]) -> None:
+    store_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = store_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(_sanitize_json(snapshots), indent=2) + "\n", encoding="utf-8")
+    tmp.replace(store_file)
+
+
+def _cleanup_orphaned_temp_dirs(work_root: Path) -> None:
+    """Remove leftover ephemeral upload/preview/AB temp folders from previous server runs."""
+    if not work_root.exists():
+        return
+    for child in work_root.iterdir():
+        if child.is_dir() and child.name.startswith(_EPHEMERAL_PREFIXES):
+            shutil.rmtree(child, ignore_errors=True)
+
+
+class _LocalhostOriginGuardMiddleware:
+    """Pure ASGI middleware blocking DNS rebinding (`Host`) and cross-origin CSRF (`Origin`/`Referer`/`Sec-Fetch-Site`)."""
+
+    def __init__(self, app: Any, allowed_hosts: set[str]) -> None:
+        self.app = app
+        self.allowed_hosts = allowed_hosts
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        req_host, req_port = _parse_host_header(headers.get("host"))
+        if req_host not in self.allowed_hosts:
+            resp = JSONResponse(
+                status_code=403,
+                content={"detail": "Forbidden Host header (dropcheck Studio only accepts localhost requests)."},
+            )
+            await resp(scope, receive, send)
+            return
+        origin = headers.get("origin")
+        if origin is not None and not _is_allowed_origin_url(origin, self.allowed_hosts, req_port):
+            resp = JSONResponse(
+                status_code=403,
+                content={"detail": "Forbidden Origin header (cross-origin requests are blocked)."},
+            )
+            await resp(scope, receive, send)
+            return
+        if str(scope.get("method", "GET")).upper() in _MUTATING_METHODS:
+            if headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+                resp = JSONResponse(
+                    status_code=403,
+                    content={"detail": "Forbidden cross-site request."},
+                )
+                await resp(scope, receive, send)
+                return
+            if origin is None:
+                referer = headers.get("referer")
+                if referer is not None and not _is_allowed_origin_url(referer, self.allowed_hosts, req_port):
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={"detail": "Forbidden Referer header (cross-origin requests are blocked)."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+def create_app(
+    workspace_dir: Path | None = None,
+    allowed_hosts: set[str] | None = None,
+) -> FastAPI:
+    """Create a self-contained localhost FastAPI app with Host/Origin protection, live progress & true cancel."""
     app = FastAPI(
         title="dropcheck Studio",
         version=__version__,
-        description="Local acoustic forensics, Blind A/B Listening Room, and DistroKid release QC.",
+        description="Local acoustic forensics, Live K+B Phase Preview, Blind A/B Room, and Streaming/Club QC.",
     )
+    allowed_host_set = {h.lower() for h in (allowed_hosts or set(_DEFAULT_LOCAL_HOSTS))}
+    app.add_middleware(_LocalhostOriginGuardMiddleware, allowed_hosts=allowed_host_set)
+
     work_root = Path(workspace_dir) if workspace_dir else Path(tempfile.mkdtemp(prefix="dropcheck_ui_"))
     work_root.mkdir(parents=True, exist_ok=True)
+    _cleanup_orphaned_temp_dirs(work_root)
 
-    snapshots: dict[str, dict] = {}
+    snap_file = work_root / "snapshots.json"
+    state_lock = threading.Lock()
+    snapshots: dict[str, dict] = _load_snapshots_disk(snap_file)
     ab_sessions: dict[str, Path] = {}
+    ab_session_order: list[str] = []
+    kb_previews: dict[str, Path] = {}
+    kb_preview_order: list[str] = []
+
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="dropcheck_dsp")
+    jobs: dict[str, dict] = {}
+    job_order: list[str] = []
+
+    def _start_job(
+        fn: Callable[[Callable[[int, str], None], Callable[[dict], None]], dict],
+        initial_stage: str = "Queued...",
+    ) -> dict:
+        jid = f"job_{uuid.uuid4().hex[:10]}"
+        cancel_tok = CancelToken()
+        started = time.monotonic()
+        with state_lock:
+            jobs[jid] = {
+                "job_id": jid,
+                "status": "running",
+                "progress_pct": 0,
+                "stage": initial_stage,
+                "started_at": started,
+                "finished_at": None,
+                "partial_result": None,
+                "partial_seq": 0,
+                "result": None,
+                "error": None,
+                "_cancel": cancel_tok,
+            }
+            job_order.append(jid)
+            while len(job_order) > _MAX_JOB_HISTORY:
+                old = job_order.pop(0)
+                if jobs.get(old, {}).get("status") != "running":
+                    jobs.pop(old, None)
+
+        def _progress(pct: int, stage: str) -> None:
+            cancel_tok.check()
+            with state_lock:
+                j = jobs.get(jid)
+                if j is not None:
+                    j["progress_pct"] = max(0, min(99, int(pct)))
+                    j["stage"] = str(stage)
+
+        def _partial(payload: dict) -> None:
+            cancel_tok.check()
+            clean_p = _sanitize_json(payload)
+            with state_lock:
+                j = jobs.get(jid)
+                if j is not None and j["status"] == "running":
+                    j["partial_result"] = clean_p
+                    j["partial_seq"] = int(j["partial_seq"]) + 1
+
+        def _runner() -> None:
+            try:
+                with bind_cancel_token(cancel_tok):
+                    res = fn(_progress, _partial)
+                cancel_tok.check()
+                clean = _sanitize_json(res)
+                with state_lock:
+                    j = jobs.get(jid)
+                    if j is not None:
+                        if cancel_tok.is_cancelled or j["status"] == "cancelled":
+                            j["status"] = "cancelled"
+                            j["stage"] = "Cancelled."
+                            if j["finished_at"] is None:
+                                j["finished_at"] = time.monotonic()
+                        else:
+                            j["status"] = "done"
+                            j["progress_pct"] = 100
+                            j["stage"] = "Done."
+                            j["finished_at"] = time.monotonic()
+                            j["result"] = clean
+            except JobCancelledError:
+                with state_lock:
+                    j = jobs.get(jid)
+                    if j is not None:
+                        j["status"] = "cancelled"
+                        j["stage"] = "Cancelled."
+                        j["finished_at"] = time.monotonic()
+            except HTTPException as exc:
+                with state_lock:
+                    j = jobs.get(jid)
+                    if j is not None:
+                        j["status"] = "error"
+                        j["error"] = str(exc.detail)
+                        j["stage"] = f"Error: {exc.detail}"
+                        j["finished_at"] = time.monotonic()
+            except Exception as exc:
+                if cancel_tok.is_cancelled:
+                    with state_lock:
+                        j = jobs.get(jid)
+                        if j is not None:
+                            j["status"] = "cancelled"
+                            j["stage"] = "Cancelled."
+                            j["finished_at"] = time.monotonic()
+                else:
+                    with state_lock:
+                        j = jobs.get(jid)
+                        if j is not None:
+                            j["status"] = "error"
+                            j["error"] = str(exc)
+                            j["stage"] = f"Error: {exc}"
+                            j["finished_at"] = time.monotonic()
+
+        executor.submit(_runner)
+        return {"job_id": jid, "status": "running", "progress_pct": 0, "stage": initial_stage}
+
+    app.state._start_job = _start_job
+    app.state._jobs = jobs
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -83,21 +380,126 @@ def create_app(workspace_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict:
-        return {"status": "ok", "version": __version__}
+        with state_lock:
+            n_snaps = len(snapshots)
+        return {"status": "ok", "version": __version__, "snapshots_count": n_snaps}
+
+    @app.get("/api/jobs/{job_id}")
+    def api_job_status(job_id: str) -> dict:
+        with state_lock:
+            j = jobs.get(job_id)
+            if not j:
+                raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+            end_t = j["finished_at"] if j["finished_at"] is not None else time.monotonic()
+            elapsed = round(max(0.0, end_t - j["started_at"]), 2)
+            out: dict[str, Any] = {
+                "job_id": j["job_id"],
+                "status": j["status"],
+                "progress_pct": j["progress_pct"],
+                "stage": j["stage"],
+                "elapsed_s": elapsed,
+            }
+            if j["status"] == "running" and j["partial_result"] is not None:
+                out["partial_result"] = j["partial_result"]
+                out["partial_seq"] = j["partial_seq"]
+            elif j["status"] == "done":
+                out["result"] = j["result"]
+            elif j["status"] == "error":
+                out["error"] = j["error"]
+            return out
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def api_job_cancel(job_id: str) -> dict:
+        with state_lock:
+            j = jobs.get(job_id)
+            if not j:
+                raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+            cancel_tok: CancelToken = j["_cancel"]
+        killed = cancel_tok.cancel()
+        with state_lock:
+            j = jobs.get(job_id)
+            if j is not None and j["status"] == "running":
+                j["status"] = "cancelled"
+                j["stage"] = "Cancelled."
+                j["finished_at"] = time.monotonic()
+            st = j["status"] if j is not None else "cancelled"
+        return {"job_id": job_id, "status": st, "terminated_processes": killed}
 
     @app.get("/api/grid")
-    def api_grid(bpm: float = 142.0) -> dict:
+    def api_grid(bpm: float = 138.0) -> dict:
         try:
             return tempo_grid_ms(bpm)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/quick")
+    async def api_quick(
+        target: str = Form("distrokid"),
+        bpm: Optional[str] = Form(None),
+        drop_bars: int = Form(8),
+        check_codecs: bool = Form(True),
+        async_job: bool = Form(False),
+        master_path: Optional[str] = Form(None),
+        refs_dir: Optional[str] = Form(None),
+        master_file: Optional[UploadFile] = File(None),
+        ref_files: list[UploadFile] = File(default=[]),
+    ) -> dict:
+        req_dir = work_root / f"quick_{uuid.uuid4().hex[:8]}"
+        req_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            def _stage_files():
+                mp = (
+                    _save_upload_sync(master_file, req_dir, "master.wav")
+                    if master_file and master_file.filename
+                    else _resolve_optional_path(master_path)
+                )
+                if not mp:
+                    raise HTTPException(status_code=400, detail="Drop a master audio file (WAV, FLAC, AIFF, or MP3) to analyze.")
+                rd = _resolve_optional_path(refs_dir)
+                rps: list[Path] = []
+                if ref_files:
+                    up_refs = req_dir / "refs"
+                    up_refs.mkdir(parents=True, exist_ok=True)
+                    for uf in ref_files:
+                        if uf.filename:
+                            rps.append(_save_upload_sync(uf, up_refs, "ref.wav"))
+                return mp, rd, rps
+
+            m_p, r_dir, r_paths = await asyncio.to_thread(_stage_files)
+            bpm_val = _parse_optional_float(bpm)
+
+            def _work(
+                progress_cb: Optional[Callable[[int, str], None]] = None,
+                partial_cb: Optional[Callable[[dict], None]] = None,
+            ) -> dict:
+                try:
+                    return run_quick_master_check(
+                        m_p, target=target, bpm=bpm_val, drop_bars=drop_bars,
+                        refs_dir=r_dir, ref_paths=r_paths or None, check_codecs=check_codecs,
+                        progress_cb=progress_cb, partial_cb=partial_cb,
+                    )
+                finally:
+                    shutil.rmtree(req_dir, ignore_errors=True)
+
+            if async_job:
+                return _start_job(_work, initial_stage=f"Queued {m_p.name}...")
+            return _sanitize_json(await asyncio.to_thread(_work, None, None))
+        except HTTPException:
+            shutil.rmtree(req_dir, ignore_errors=True)
+            raise
+        except Exception as exc:
+            shutil.rmtree(req_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/kb")
     async def api_kb(
-        bpm: float = Form(...),
+        bpm: Optional[str] = Form(None),
         key: Optional[str] = Form(None),
-        drop_bar: Optional[int] = Form(None),
+        bass_style: str = Form("rolling_16th"),
+        handoff_frac: Optional[str] = Form(None),
+        drop_bar: Optional[str] = Form(None),
         drop_bars: int = Form(8),
+        async_job: bool = Form(False),
         kick_path: Optional[str] = Form(None),
         bass_path: Optional[str] = Form(None),
         refs_dir: Optional[str] = Form(None),
@@ -107,112 +509,236 @@ def create_app(workspace_dir: Path | None = None) -> FastAPI:
         req_dir = work_root / f"kb_{uuid.uuid4().hex[:8]}"
         req_dir.mkdir(parents=True, exist_ok=True)
         try:
-            k_p = _save_upload(kick_file, req_dir, "kick.wav") if kick_file and kick_file.filename else _resolve_optional_path(kick_path)
-            b_p = _save_upload(bass_file, req_dir, "bass.wav") if bass_file and bass_file.filename else _resolve_optional_path(bass_path)
-            if not k_p or not b_p:
-                raise HTTPException(status_code=400, detail="Provide both kick and bass audio (upload or local file path).")
-            r_dir = _resolve_optional_path(refs_dir)
-            return run_kb_check(
-                k_p, b_p, bpm=bpm, key=key or None, drop_bar=drop_bar, drop_bars=drop_bars,
-                refs_dir=r_dir, include_waveform=True,
-            )
+            def _stage_files():
+                kp = _save_upload_sync(kick_file, req_dir, "kick.wav") if kick_file and kick_file.filename else _resolve_optional_path(kick_path)
+                bp = _save_upload_sync(bass_file, req_dir, "bass.wav") if bass_file and bass_file.filename else _resolve_optional_path(bass_path)
+                if not kp or not bp:
+                    raise HTTPException(status_code=400, detail="Drop both Kick and Bass audio files (or provide local paths).")
+                rd = _resolve_optional_path(refs_dir)
+                return kp, bp, rd
+
+            k_p, b_p, r_dir = await asyncio.to_thread(_stage_files)
+            bpm_val = _parse_optional_float(bpm)
+            hf_val = _parse_optional_float(handoff_frac)
+            dbar_val = _parse_optional_int(drop_bar)
+
+            def _work(
+                progress_cb: Optional[Callable[[int, str], None]] = None,
+                _partial_cb: Optional[Callable[[dict], None]] = None,
+            ) -> dict:
+                try:
+                    rep = run_kb_check(
+                        k_p, b_p, bpm=bpm_val, key=(key or "").strip() or None,
+                        drop_bar=dbar_val, drop_bars=drop_bars,
+                        refs_dir=r_dir, bass_style=bass_style, handoff_frac=hf_val,
+                        include_waveform=True, include_preview_buffers=True,
+                        progress_cb=progress_cb,
+                    )
+                    bufs = rep.pop("_preview_buffers", None)
+                    if isinstance(bufs, dict) and bufs:
+                        pid = f"kbp_{uuid.uuid4().hex[:8]}"
+                        pdir = work_root / pid
+                        pdir.mkdir(parents=True, exist_ok=True)
+                        track_urls: dict[str, str] = {}
+                        for name, arr in bufs.items():
+                            write_pcm24_wav(pdir / f"{name}.wav", arr, sr=DEFAULT_SR)
+                            track_urls[name] = f"/api/kb/{pid}/audio/{name}"
+                        with state_lock:
+                            kb_previews[pid] = pdir
+                            kb_preview_order.append(pid)
+                            while len(kb_preview_order) > _MAX_PREVIEW_SESSIONS:
+                                old_pid = kb_preview_order.pop(0)
+                                old_dir = kb_previews.pop(old_pid, None)
+                                if old_dir:
+                                    shutil.rmtree(old_dir, ignore_errors=True)
+                        rep["preview"] = {
+                            "session_id": pid,
+                            "fix_nudge_ms": rep["phase"]["fix_nudge_ms"],
+                            "tracks": track_urls,
+                        }
+                    return rep
+                finally:
+                    shutil.rmtree(req_dir, ignore_errors=True)
+
+            if async_job:
+                return _start_job(_work, initial_stage="Queued Kick + Bass phase analysis...")
+            return _sanitize_json(await asyncio.to_thread(_work, None, None))
         except HTTPException:
+            shutil.rmtree(req_dir, ignore_errors=True)
             raise
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
             shutil.rmtree(req_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/kb/{preview_id}/audio/{track}")
+    def api_kb_preview_audio(preview_id: str, track: str) -> FileResponse:
+        with state_lock:
+            pdir = kb_previews.get(preview_id)
+        if not pdir or not pdir.exists():
+            raise HTTPException(status_code=404, detail="Preview session expired")
+        safe = track.strip().lower()
+        if safe not in ("original", "fixed", "kick", "bass"):
+            raise HTTPException(status_code=400, detail=f"Invalid preview track: {track}")
+        fp = pdir / f"{safe}.wav"
+        if not fp.exists():
+            raise HTTPException(status_code=404, detail="Preview WAV not found")
+        return FileResponse(str(fp), media_type="audio/wav", filename=f"kb_{safe}.wav")
 
     @app.post("/api/audit")
     async def api_audit(
-        bpm: float = Form(...),
+        bpm: Optional[str] = Form(None),
         label: Optional[str] = Form(None),
         key: Optional[str] = Form(None),
-        drop_bar: Optional[int] = Form(None),
+        bass_style: str = Form("rolling_16th"),
+        drop_bar: Optional[str] = Form(None),
         drop_bars: int = Form(8),
         profile: str = Form("club"),
-        limiter_gain: Optional[float] = Form(None),
+        limiter_gain: Optional[str] = Form(None),
         limiter_ceiling: float = Form(0.0),
+        stem_roles: Optional[str] = Form(None),
+        async_job: bool = Form(False),
         stems_dir: Optional[str] = Form(None),
         master_path: Optional[str] = Form(None),
         premaster_path: Optional[str] = Form(None),
         refs_dir: Optional[str] = Form(None),
         stem_files: list[UploadFile] = File(default=[]),
+        ref_files: list[UploadFile] = File(default=[]),
         master_file: Optional[UploadFile] = File(None),
         premaster_file: Optional[UploadFile] = File(None),
     ) -> dict:
         req_dir = work_root / f"audit_{uuid.uuid4().hex[:8]}"
         req_dir.mkdir(parents=True, exist_ok=True)
         try:
-            s_dir = _resolve_optional_path(stems_dir)
-            if stem_files:
-                up_stems = req_dir / "stems"
-                up_stems.mkdir(parents=True, exist_ok=True)
-                saved_any = False
-                for uf in stem_files:
-                    if uf.filename:
-                        _save_upload(uf, up_stems, "stem.wav")
-                        saved_any = True
-                if saved_any:
-                    s_dir = up_stems
-            m_p = _save_upload(master_file, req_dir, "master.wav") if master_file and master_file.filename else _resolve_optional_path(master_path)
-            pre_p = _save_upload(premaster_file, req_dir, "premaster.wav") if premaster_file and premaster_file.filename else _resolve_optional_path(premaster_path)
-            r_dir = _resolve_optional_path(refs_dir)
-            if not s_dir and not m_p:
-                raise HTTPException(status_code=400, detail="Provide at least a stems folder/upload or a master file.")
+            def _stage_files():
+                sd = _resolve_optional_path(stems_dir)
+                if stem_files:
+                    up_stems = req_dir / "stems"
+                    up_stems.mkdir(parents=True, exist_ok=True)
+                    saved_any = False
+                    for uf in stem_files:
+                        if uf.filename:
+                            _save_upload_sync(uf, up_stems, "stem.wav")
+                            saved_any = True
+                    if saved_any:
+                        sd = up_stems
+                mp = _save_upload_sync(master_file, req_dir, "master.wav") if master_file and master_file.filename else _resolve_optional_path(master_path)
+                pp = _save_upload_sync(premaster_file, req_dir, "premaster.wav") if premaster_file and premaster_file.filename else _resolve_optional_path(premaster_path)
+                rd = _resolve_optional_path(refs_dir)
+                rps: list[Path] = []
+                if ref_files:
+                    up_refs = req_dir / "refs"
+                    up_refs.mkdir(parents=True, exist_ok=True)
+                    for uf in ref_files:
+                        if uf.filename:
+                            rps.append(_save_upload_sync(uf, up_refs, "ref.wav"))
+                if not sd and not mp:
+                    raise HTTPException(status_code=400, detail="Provide at least stems (files/folder) or a master file.")
+                return sd, mp, pp, rd, rps
 
-            rep = run_mix_audit(
-                bpm=bpm, stems_dir=s_dir, master_path=m_p, premaster_path=pre_p,
-                key=key or None, drop_bar=drop_bar, drop_bars=drop_bars, refs_dir=r_dir,
-                profile=profile, limiter_gain_db=limiter_gain, limiter_ceiling_db=limiter_ceiling,
-            )
-            snap_id = f"snap_{len(snapshots) + 1:02d}_{uuid.uuid4().hex[:4]}"
-            snap_label = (label or "").strip() or (m_p.stem if m_p else (s_dir.name if s_dir else snap_id))
-            snapshots[snap_id] = {
-                "id": snap_id,
-                "label": snap_label,
-                "created_at": round(time.time(), 1),
-                "report": rep,
-            }
-            rep["snapshot_id"] = snap_id
-            rep["snapshot_label"] = snap_label
-            return rep
+            s_dir, m_p, pre_p, r_dir, r_paths = await asyncio.to_thread(_stage_files)
+
+            role_overrides: dict[str, str] | None = None
+            if stem_roles and stem_roles.strip():
+                try:
+                    parsed = json.loads(stem_roles)
+                    if isinstance(parsed, dict):
+                        role_overrides = {str(k): str(v) for k, v in parsed.items()}
+                except json.JSONDecodeError as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid stem_roles JSON: {exc}") from exc
+
+            bpm_val = _parse_optional_float(bpm)
+            dbar_val = _parse_optional_int(drop_bar)
+            lg_val = _parse_optional_float(limiter_gain)
+
+            def _work(
+                progress_cb: Optional[Callable[[int, str], None]] = None,
+                _partial_cb: Optional[Callable[[dict], None]] = None,
+            ) -> dict:
+                try:
+                    rep = run_mix_audit(
+                        bpm=bpm_val, stems_dir=s_dir, master_path=m_p, premaster_path=pre_p,
+                        role_overrides=role_overrides, bass_style=bass_style,
+                        key=(key or "").strip() or None,
+                        drop_bar=dbar_val, drop_bars=drop_bars, refs_dir=r_dir, ref_paths=r_paths or None,
+                        profile=profile, limiter_gain_db=lg_val, limiter_ceiling_db=limiter_ceiling,
+                        progress_cb=progress_cb,
+                    )
+                    with state_lock:
+                        snap_id = f"snap_{len(snapshots) + 1:02d}_{uuid.uuid4().hex[:4]}"
+                        snap_label = (label or "").strip() or (m_p.stem if m_p else (s_dir.name if s_dir else snap_id))
+                        snapshots[snap_id] = {
+                            "id": snap_id,
+                            "label": snap_label,
+                            "created_at": round(time.time(), 1),
+                            "report": _sanitize_json(rep),
+                        }
+                        _save_snapshots_disk(snap_file, snapshots)
+                    rep["snapshot_id"] = snap_id
+                    rep["snapshot_label"] = snap_label
+                    return rep
+                finally:
+                    shutil.rmtree(req_dir, ignore_errors=True)
+
+            if async_job:
+                return _start_job(_work, initial_stage="Queued full mix & stem audit...")
+            return _sanitize_json(await asyncio.to_thread(_work, None, None))
         except HTTPException:
+            shutil.rmtree(req_dir, ignore_errors=True)
             raise
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
             shutil.rmtree(req_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/snapshots")
     def api_snapshots() -> list[dict]:
-        return [
-            {
-                "id": s["id"],
-                "label": s["label"],
-                "created_at": s["created_at"],
-                "lufs": (s["report"].get("master_ebur128") or {}).get("lufs"),
-                "handoff_deg": (s["report"].get("phase") or {}).get("handoff_phase_deg"),
-                "peak_gr_db": (s["report"].get("limiter_gr") or {}).get("peak_gr_db"),
-            }
-            for s in snapshots.values()
-        ]
+        with state_lock:
+            return [
+                {
+                    "id": s["id"],
+                    "label": s["label"],
+                    "created_at": s["created_at"],
+                    "bpm": s["report"].get("bpm"),
+                    "lufs": (s["report"].get("master_ebur128") or {}).get("lufs"),
+                    "true_peak_db": (s["report"].get("master_ebur128") or {}).get("true_peak_db"),
+                    "handoff_deg": (s["report"].get("phase") or {}).get("handoff_phase_deg"),
+                    "peak_gr_db": (s["report"].get("limiter_gr") or {}).get("peak_gr_db"),
+                }
+                for s in snapshots.values()
+            ]
+
+    @app.get("/api/snapshots/{snap_id}")
+    def api_get_snapshot(snap_id: str) -> dict:
+        with state_lock:
+            s = snapshots.get(snap_id)
+            if not s:
+                raise HTTPException(status_code=404, detail=f"Snapshot not found: {snap_id}")
+            return _sanitize_json(s)
+
+    @app.delete("/api/snapshots/{snap_id}")
+    def api_delete_snapshot(snap_id: str) -> dict:
+        with state_lock:
+            if snap_id not in snapshots:
+                raise HTTPException(status_code=404, detail=f"Snapshot not found: {snap_id}")
+            del snapshots[snap_id]
+            _save_snapshots_disk(snap_file, snapshots)
+            return {"deleted": snap_id, "remaining": len(snapshots)}
 
     @app.post("/api/diff")
     def api_diff(payload: DiffPayload) -> dict:
-        old_rep = payload.old_report
-        new_rep = payload.new_report
-        if payload.old_id:
-            if payload.old_id not in snapshots:
-                raise HTTPException(status_code=404, detail=f"Snapshot not found: {payload.old_id}")
-            old_rep = snapshots[payload.old_id]["report"]
-        if payload.new_id:
-            if payload.new_id not in snapshots:
-                raise HTTPException(status_code=404, detail=f"Snapshot not found: {payload.new_id}")
-            new_rep = snapshots[payload.new_id]["report"]
+        with state_lock:
+            old_rep = payload.old_report
+            new_rep = payload.new_report
+            if payload.old_id:
+                if payload.old_id not in snapshots:
+                    raise HTTPException(status_code=404, detail=f"Snapshot not found: {payload.old_id}")
+                old_rep = snapshots[payload.old_id]["report"]
+            if payload.new_id:
+                if payload.new_id not in snapshots:
+                    raise HTTPException(status_code=404, detail=f"Snapshot not found: {payload.new_id}")
+                new_rep = snapshots[payload.new_id]["report"]
         if not old_rep or not new_rep:
             raise HTTPException(status_code=400, detail="Provide two snapshot IDs or two audit reports.")
-        return diff_audits(old_rep, new_rep)
+        return _sanitize_json(diff_audits(old_rep, new_rep))
 
     @app.post("/api/release")
     async def api_release(
@@ -224,23 +750,30 @@ def create_app(workspace_dir: Path | None = None) -> FastAPI:
         req_dir = work_root / f"rel_{uuid.uuid4().hex[:8]}"
         req_dir.mkdir(parents=True, exist_ok=True)
         try:
-            m_p = _save_upload(master_file, req_dir, "master.wav") if master_file and master_file.filename else _resolve_optional_path(master_path)
-            if not m_p:
-                raise HTTPException(status_code=400, detail="Provide a master file (upload or local path).")
-            return check_release_readiness(m_p, target=target, check_codecs=check_codecs)
+            def _work() -> dict:
+                try:
+                    mp = _save_upload_sync(master_file, req_dir, "master.wav") if master_file and master_file.filename else _resolve_optional_path(master_path)
+                    if not mp:
+                        raise HTTPException(status_code=400, detail="Provide a master file (upload or local path).")
+                    return check_release_readiness(mp, target=target, check_codecs=check_codecs)
+                finally:
+                    shutil.rmtree(req_dir, ignore_errors=True)
+
+            return _sanitize_json(await asyncio.to_thread(_work))
         except HTTPException:
+            shutil.rmtree(req_dir, ignore_errors=True)
             raise
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
             shutil.rmtree(req_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/ab/create")
     async def api_ab_create(
-        bpm: float = Form(142.0),
+        bpm: Optional[str] = Form(None),
         mode: str = Form("linear115"),
         clip_bars: int = Form(8),
-        seed: Optional[int] = Form(None),
+        seed: Optional[str] = Form(None),
+        async_job: bool = Form(False),
         local_paths: Optional[str] = Form(None),
         files: list[UploadFile] = File(default=[]),
     ) -> dict:
@@ -248,51 +781,80 @@ def create_app(workspace_dir: Path | None = None) -> FastAPI:
         sess_dir = work_root / sid
         up_dir = sess_dir / "_uploads"
         up_dir.mkdir(parents=True, exist_ok=True)
-        tracks: list[tuple[str, Path, float]] = []
         try:
-            for uf in files:
-                if uf.filename:
-                    saved = _save_upload(uf, up_dir, "clip.wav")
-                    tracks.append((saved.stem, saved, bpm))
-            if local_paths:
-                for raw in local_paths.replace(",", "\n").splitlines():
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    p = Path(line).expanduser()
-                    if not p.exists():
-                        raise HTTPException(status_code=400, detail=f"Path not found: {p}")
-                    if p.is_dir():
-                        for fp in sorted(x for x in p.iterdir() if x.is_file() and x.suffix.lower() in AUDIO_EXTS):
-                            tracks.append((fp.stem, fp, bpm))
-                    elif p.is_file():
-                        tracks.append((p.stem, p, bpm))
-            if len(tracks) < 2:
-                raise HTTPException(status_code=400, detail="Provide at least 2 tracks for a blind A/B session.")
+            bpm_val = _parse_optional_float(bpm)
+            seed_val = _parse_optional_int(seed)
 
-            out_dir = sess_dir / "pack"
-            create_blind_session(tracks, out_dir=out_dir, mode=mode, clip_bars=clip_bars, seed=seed)
-            ab_sessions[sid] = out_dir
-            shutil.rmtree(up_dir, ignore_errors=True)
+            def _stage_files() -> list[tuple[str, Path, float | None]]:
+                trks: list[tuple[str, Path, float | None]] = []
+                for uf in files:
+                    if uf.filename:
+                        saved = _save_upload_sync(uf, up_dir, "clip.wav")
+                        trks.append((Path(uf.filename).stem, saved, bpm_val))
+                if local_paths:
+                    for raw in local_paths.replace(",", "\n").splitlines():
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        p = Path(line).expanduser()
+                        if not p.exists():
+                            raise HTTPException(status_code=400, detail=f"Path not found: {p}")
+                        if p.is_dir():
+                            for fp in sorted(x for x in p.iterdir() if x.is_file() and x.suffix.lower() in AUDIO_EXTS):
+                                trks.append((fp.stem, fp, bpm_val))
+                        elif p.is_file():
+                            trks.append((p.stem, p, bpm_val))
+                if len(trks) < 2:
+                    raise HTTPException(status_code=400, detail="Drop at least 2 tracks to start a Blind A/B session.")
+                return trks
 
-            # Read ONLY anonymous slot metadata (NEVER return source_label or source_path before reveal!)
-            spoiler = json.loads((out_dir / ".spoiler_key.json").read_text())
-            anon_slots = [
-                {
-                    "slot": e["slot"],
-                    "dur_s": e["dur_s"],
-                    "peak_dbfs": e["peak_dbfs"],
-                    "audio_url": f"/api/ab/{sid}/audio/{e['slot']}",
-                }
-                for e in spoiler["entries"]
-            ]
-            return {
-                "session_id": sid,
-                "mode": spoiler["mode"],
-                "target_lufs": spoiler["target_lufs"],
-                "clip_bars": spoiler["clip_bars"],
-                "slots": anon_slots,
-            }
+            tracks = await asyncio.to_thread(_stage_files)
+
+            def _work(
+                progress_cb: Optional[Callable[[int, str], None]] = None,
+                _partial_cb: Optional[Callable[[dict], None]] = None,
+            ) -> dict:
+                try:
+                    out_dir = sess_dir / "pack"
+                    create_blind_session(
+                        tracks, out_dir=out_dir, mode=mode, clip_bars=clip_bars, seed=seed_val,
+                        write_scan_wav=False, progress_cb=progress_cb,
+                    )
+                    shutil.rmtree(up_dir, ignore_errors=True)
+                    with state_lock:
+                        ab_sessions[sid] = out_dir
+                        ab_session_order.append(sid)
+                        while len(ab_session_order) > _MAX_AB_SESSIONS:
+                            old_sid = ab_session_order.pop(0)
+                            old_dir = ab_sessions.pop(old_sid, None)
+                            if old_dir:
+                                shutil.rmtree(old_dir.parent, ignore_errors=True)
+
+                    spoiler = json.loads((out_dir / ".spoiler_key.json").read_text())
+                    anon_slots = [
+                        {
+                            "slot": e["slot"],
+                            "dur_s": e["dur_s"],
+                            "peak_dbfs": e["peak_dbfs"],
+                            "audio_url": f"/api/ab/{sid}/audio/{e['slot']}",
+                        }
+                        for e in spoiler["entries"]
+                    ]
+                    return {
+                        "session_id": sid,
+                        "mode": spoiler["mode"],
+                        "target_lufs": spoiler["target_lufs"],
+                        "headroom_trim_db": spoiler.get("headroom_trim_db", 0.0),
+                        "clip_bars": spoiler["clip_bars"],
+                        "slots": anon_slots,
+                    }
+                except Exception:
+                    shutil.rmtree(sess_dir, ignore_errors=True)
+                    raise
+
+            if async_job:
+                return _start_job(_work, initial_stage=f"Queued {len(tracks)} tracks for Blind A/B...")
+            return _sanitize_json(await asyncio.to_thread(_work, None, None))
         except HTTPException:
             shutil.rmtree(sess_dir, ignore_errors=True)
             raise
@@ -302,7 +864,8 @@ def create_app(workspace_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/ab/{session_id}/audio/{slot}")
     def api_ab_audio(session_id: str, slot: str) -> FileResponse:
-        out_dir = ab_sessions.get(session_id)
+        with state_lock:
+            out_dir = ab_sessions.get(session_id)
         if not out_dir or not out_dir.exists():
             raise HTTPException(status_code=404, detail="Blind session not found")
         code = slot.strip().upper()
@@ -313,7 +876,8 @@ def create_app(workspace_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/ab/{session_id}/reveal")
     def api_ab_reveal(session_id: str, payload: RevealPayload) -> dict:
-        out_dir = ab_sessions.get(session_id)
+        with state_lock:
+            out_dir = ab_sessions.get(session_id)
         if not out_dir or not out_dir.exists():
             raise HTTPException(status_code=404, detail="Blind session not found")
         lines = ["slot\tverdict\tnotes"]
@@ -323,6 +887,6 @@ def create_app(workspace_dir: Path | None = None) -> FastAPI:
                 lines.append(f"{slot.strip().upper()}\t{v}\t{item.notes.replace(chr(9), ' ').strip()}")
         v_path = out_dir / "verdicts_ui.tsv"
         v_path.write_text("\n".join(lines) + "\n")
-        return reveal_blind_session(out_dir, verdicts_path=v_path)
+        return _sanitize_json(reveal_blind_session(out_dir, verdicts_path=v_path))
 
     return app

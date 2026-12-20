@@ -31,12 +31,23 @@ def _zp_bandpass_1d(x: np.ndarray, lo_hz: float, hi_hz: float, sr: int, order: i
 
 
 def spec_16band_db(x_lr: np.ndarray, sr: int = DEFAULT_SR) -> dict[str, float]:
-    """16-band (~1/3-octave) Parseval RMS profile normalized to total stereo RMS (dB)."""
+    """16-band (~1/3-octave) Parseval RMS profile normalized to total stereo RMS (dB), single-FFT fast path."""
     arr = ensure_stereo(x_lr)
+    n = len(arr)
     rms_all = math.sqrt(float(np.mean(arr * arr)) + 1e-24)
+    if n < 16:
+        return {f"{lo}-{hi}": -240.0 for lo, hi in MIX_BANDS_16}
+    freqs = np.fft.rfftfreq(n, 1.0 / float(sr))
+    weights = np.full(len(freqs), 2.0, dtype=np.float64)
+    weights[0] = 1.0
+    if n % 2 == 0:
+        weights[-1] = 1.0
+    mag2 = (np.abs(np.fft.rfft(arr[:, 0])) ** 2 + np.abs(np.fft.rfft(arr[:, 1])) ** 2) * (0.5 * weights) / (float(n) * float(n))
     out: dict[str, float] = {}
     for lo, hi in MIX_BANDS_16:
-        r = parseval_band_rms(arr, float(lo), float(hi), sr=sr)
+        mask = (freqs >= float(lo)) & (freqs < float(hi))
+        pwr = float(np.sum(mag2[mask])) if np.any(mask) else 1e-24
+        r = math.sqrt(max(pwr, 1e-24))
         out[f"{lo}-{hi}"] = round(20.0 * math.log10(max(r, 1e-12) / rms_all), 2)
     return out
 

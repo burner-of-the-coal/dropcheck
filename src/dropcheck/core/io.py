@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import lfilter
 
+from dropcheck.core.cancel import CancelToken, get_active_cancel_token
+
 DEFAULT_SR = 48000
 _PCM24_MAX = 8388607.0
 _RE_I = re.compile(r"^\s*I:\s*(-?\d+(?:\.\d+)?|-[iI]nf)\s*LUFS", re.M)
@@ -44,12 +46,21 @@ class LoudnessSummary:
 
 def require_ffmpeg(exe: str = "ffmpeg") -> str:
     found = shutil.which(exe)
-    if not found:
-        raise RuntimeError(
-            f"'{exe}' was not found on PATH. Install ffmpeg (e.g. `brew install ffmpeg` on macOS "
-            "or `apt install ffmpeg` on Linux) to decode audio and measure EBU R128 loudness."
-        )
-    return found
+    if found:
+        return found
+    if exe == "ffmpeg":
+        try:
+            import imageio_ffmpeg  # type: ignore
+
+            bundled = imageio_ffmpeg.get_ffmpeg_exe()
+            if bundled and Path(bundled).exists():
+                return bundled
+        except Exception:
+            pass
+    raise RuntimeError(
+        f"'{exe}' was not found on PATH. Install ffmpeg (e.g. `brew install ffmpeg` on macOS, "
+        "`apt install ffmpeg` on Linux, or `pip install imageio-ffmpeg`) to decode audio and measure EBU R128 loudness."
+    )
 
 
 def ensure_stereo(x: np.ndarray) -> np.ndarray:
@@ -72,6 +83,32 @@ def to_mono(x: np.ndarray) -> np.ndarray:
     raise ValueError(f"Expected 1D or 2D audio array, got shape {arr.shape}")
 
 
+def run_subprocess(
+    cmd: list[str],
+    *,
+    text: bool = False,
+    check: bool = True,
+    cancel_token: CancelToken | None = None,
+) -> subprocess.CompletedProcess:
+    """Run an external command via `Popen`, registering it with any active `CancelToken`."""
+    tok = cancel_token or get_active_cancel_token()
+    if tok is not None:
+        tok.check()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text)
+    if tok is not None:
+        tok.track(proc)
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        if tok is not None:
+            tok.untrack(proc)
+    if tok is not None:
+        tok.check()
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def load_audio(
     path: str | Path,
     sr: int = DEFAULT_SR,
@@ -91,9 +128,10 @@ def load_audio(
         cmd += ["-t", f"{float(dur_s):.6f}"]
     cmd += [
         "-i", str(p),
+        "-vn", "-sn", "-dn",
         "-f", "f64le", "-acodec", "pcm_f64le", "-ac", "2", "-ar", str(int(sr)), "pipe:1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, check=True)
+    proc = run_subprocess(cmd, text=False, check=True)
     if not proc.stdout:
         return np.zeros((0, 2), dtype=np.float64)
     return np.frombuffer(proc.stdout, dtype="<f8").reshape(-1, 2).copy()
@@ -109,7 +147,7 @@ def probe_duration_s(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
         exe, "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(p),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    proc = run_subprocess(cmd, text=True, check=True)
     return float(proc.stdout.strip())
 
 
@@ -166,15 +204,15 @@ def ebur128(
         p = Path(source)
         if not p.exists():
             raise FileNotFoundError(f"Audio file not found: {p}")
-        cmd = [exe, "-nostats", "-i", str(p), "-filter_complex", "ebur128=peak=true", "-f", "null", "-"]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        cmd = [exe, "-nostats", "-i", str(p), "-vn", "-filter_complex", "ebur128=peak=true", "-f", "null", "-"]
+        proc = run_subprocess(cmd, text=True, check=True)
         return _parse_ebur128(proc.stderr)
     if sr is None:
         raise ValueError("sr is required when source is an ndarray")
     with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
         write_pcm24_wav(tmp.name, source, sr=int(sr))
-        cmd = [exe, "-nostats", "-i", tmp.name, "-filter_complex", "ebur128=peak=true", "-f", "null", "-"]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        cmd = [exe, "-nostats", "-i", tmp.name, "-vn", "-filter_complex", "ebur128=peak=true", "-f", "null", "-"]
+        proc = run_subprocess(cmd, text=True, check=True)
         return _parse_ebur128(proc.stderr)
 
 

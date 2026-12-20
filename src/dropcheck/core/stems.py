@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -10,22 +11,90 @@ from scipy.signal import butter, sosfiltfilt
 
 from dropcheck.core.io import DEFAULT_SR, ensure_stereo
 
-_ROLE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("kick", ("kick", "kck", "bd", "01_k")),
-    ("bass", ("bass", "sub", "bs", "02_b")),
-    ("tops", ("top", "drum", "perc", "hat", "clap", "snare", "ride", "shaker")),
-    ("leads", ("lead", "synth", "arp", "acid", "melod", "hook", "stab", "pluck")),
-    ("vocals", ("voc", "vox", "voice", "chant", "choir")),
-    ("tails", ("tail", "return", "reverb", "verb", "delay", "send")),
-    ("fx", ("fx", "riser", "impact", "pad", "atmos", "sweep", "sfx")),
+VALID_STEM_ROLES: tuple[str, ...] = (
+    "kick", "bass", "tops", "leads", "vocals", "tails", "fx", "other",
 )
+
+_ROLE_TOKENS: tuple[tuple[str, frozenset[str], tuple[str, ...]], ...] = (
+    (
+        "kick",
+        frozenset({"kick", "kicks", "kck", "bd", "bd1", "bd2", "kickdrum", "bassdrum"}),
+        ("kick", "kck", "kickdrum"),
+    ),
+    (
+        "bass",
+        frozenset({"bass", "basses", "bassline", "sub", "subs", "subbass", "bs", "808", "808s", "rumble", "reese", "lowend", "lows"}),
+        ("bass", "subbass", "808", "rumble", "reese"),
+    ),
+    (
+        "tops",
+        frozenset({
+            "top", "tops", "drum", "drums", "perc", "percs", "percussion",
+            "hat", "hats", "hihat", "hihats", "hh", "oh", "ch",
+            "clap", "claps", "snare", "snares", "snr", "ride", "rides",
+            "shaker", "shakers", "cym", "cymbal", "cymbals", "crash",
+            "tom", "toms", "rim", "rimshot", "fill", "fills",
+        }),
+        ("drum", "perc", "hihat", "hat", "clap", "snare", "shaker", "cym"),
+    ),
+    (
+        "leads",
+        frozenset({
+            "lead", "leads", "synth", "synths", "arp", "arps", "acid",
+            "melody", "melodic", "melod", "hook", "hooks", "stab", "stabs",
+            "pluck", "plucks", "chord", "chords", "keys", "piano",
+            "guitar", "gtr", "brass", "bell", "bells", "seq", "absynth",
+            "serum", "vital", "303",
+        }),
+        ("lead", "synth", "arp", "melod", "stab", "pluck", "chord"),
+    ),
+    (
+        "vocals",
+        frozenset({"voc", "vocs", "vocal", "vocals", "vox", "voice", "voices", "chant", "chants", "choir", "acapella"}),
+        ("voc", "vox"),
+    ),
+    (
+        "tails",
+        frozenset({"tail", "tails", "return", "returns", "reverb", "reverbs", "verb", "verbs", "delay", "delays", "send", "sends", "wet"}),
+        ("tail", "return", "reverb", "delay"),
+    ),
+    (
+        "fx",
+        frozenset({
+            "fx", "sfx", "riser", "risers", "impact", "impacts", "pad", "pads",
+            "atmos", "atmo", "atmosphere", "sweep", "sweeps", "uplifter",
+            "downlifter", "noise", "ambience", "ambient", "drone", "drones",
+            "texture", "textures",
+        }),
+        ("riser", "impact", "atmos", "sweep", "pad"),
+    ),
+)
+_SUB_NUM_RE = re.compile(r"^sub\d+$")
+_BD_NUM_RE = re.compile(r"^bd\d+$")
+
+
+def _tokenize_stem_name(stem_name: str) -> list[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", stem_name)
+    return [tok for tok in re.split(r"[^a-z0-9]+", spaced.lower()) if tok]
 
 
 def classify_stem_role(stem_name: str) -> str:
-    """Infer stem role from filename stem (case-insensitive); returns 'other' if unknown."""
+    """Infer stem role from filename using word-boundary tokens (immune to 'stabs'->'bs' bugs)."""
     low = stem_name.lower()
-    for role, kws in _ROLE_KEYWORDS:
-        if any(k in low for k in kws):
+    tokens = _tokenize_stem_name(stem_name)
+    tok_set = set(tokens)
+    if low.startswith("01_k"):
+        return "kick"
+    if low.startswith("02_b"):
+        return "bass"
+    for role, exact_set, prefixes in _ROLE_TOKENS:
+        if tok_set & exact_set:
+            return role
+        if role == "kick" and any(_BD_NUM_RE.match(t) for t in tokens):
+            return "kick"
+        if role == "bass" and any(_SUB_NUM_RE.match(t) for t in tokens):
+            return "bass"
+        if any(any(t.startswith(p) for p in prefixes) for t in tokens):
             return role
     return "other"
 
@@ -198,6 +267,7 @@ def analyze_stems(
     bass_name: str | None = None,
     premaster_lr: np.ndarray | None = None,
     top_k_peaks: int = 5,
+    role_overrides: dict[str, str] | None = None,
 ) -> dict:
     """Run full per-stem sub-leak, low-mid hygiene, clipping, peak-blame, and optional null audit."""
     if not stems:
@@ -205,6 +275,12 @@ def analyze_stems(
     n = min(len(ensure_stereo(v)) for v in stems.values())
     arrs = {k: ensure_stereo(v)[:n] for k, v in stems.items()}
     roles = {k: classify_stem_role(k) for k in arrs}
+    if role_overrides:
+        valid = set(VALID_STEM_ROLES)
+        for name, forced in role_overrides.items():
+            f_low = str(forced).strip().lower()
+            if name in roles and f_low in valid:
+                roles[name] = f_low
     if kick_name and kick_name in arrs:
         roles[kick_name] = "kick"
     if bass_name and bass_name in arrs:

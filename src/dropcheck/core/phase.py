@@ -13,12 +13,39 @@ import numpy as np
 from scipy.signal import butter, sosfiltfilt
 from scipy.signal.windows import hann
 
-from dropcheck.core.beatgrid import detect_kick_beat_offset, estimate_f0_hz, hz_to_note
+from dropcheck.core.beatgrid import (
+    detect_kick_beat_offset,
+    estimate_f0_hz,
+    estimate_rolling16_f0_hz,
+    hz_to_note,
+)
 from dropcheck.core.io import DEFAULT_SR, ensure_stereo, to_mono
 
 _SILENCE_RMS = 1e-12
 _PWR_FLOOR = 1e-24
 _PHASE_MIN_AMP = 1e-12
+
+BASS_STYLE_HANDOFF: dict[str, float] = {
+    "rolling_16th": 0.25,   # Psytrance / Hard Techno 16th-note rolling bass (K-B-B-B)
+    "offbeat_8th": 0.50,    # House / Trance / Peak Techno offbeat 8th bass
+    "sustained_sub": 0.125, # Sustained / sidechained sub-bass under kick tail
+}
+
+
+def resolve_handoff_frac(bass_style: str = "rolling_16th", handoff_frac: float | None = None) -> tuple[str, float]:
+    """Return `(normalized_style, handoff_frac)` for 4-on-the-floor kick-to-bass handoff timing."""
+    if handoff_frac is not None:
+        hf = float(handoff_frac)
+        if not (0.05 <= hf <= 0.85):
+            raise ValueError(f"handoff_frac must be in [0.05, 0.85], got {hf}")
+        for k, v in BASS_STYLE_HANDOFF.items():
+            if abs(v - hf) < 1e-4:
+                return k, hf
+        return "custom", hf
+    key = str(bass_style or "rolling_16th").strip().lower()
+    if key not in BASS_STYLE_HANDOFF:
+        raise ValueError(f"Unknown bass_style {bass_style!r}; expected one of {sorted(BASS_STYLE_HANDOFF)}")
+    return key, BASS_STYLE_HANDOFF[key]
 
 
 def _bandpass(x: np.ndarray, sr: int, lo_hz: float, hi_hz: float, order: int = 4) -> np.ndarray:
@@ -159,6 +186,9 @@ class PhaseDiagnostic:
     sub_stereo: dict[str, float | None]
     per_note_phase_deg: dict[str, dict[str, float | int]]
     status: str
+    bass_style: str = "rolling_16th"
+    handoff_frac: float = 0.25
+    key_detected: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -171,15 +201,17 @@ def analyze_kb_phase(
     sr: int = DEFAULT_SR,
     f0_hz: float | None = None,
     track_per_beat_f0: bool = True,
-    handoff_frac: float = 0.25,
+    handoff_frac: float | None = None,
+    bass_style: str = "rolling_16th",
     win_periods: float = 3.0,
 ) -> PhaseDiagnostic:
     """Measure full Kick+Bass handoff phase, 80 ms cancellation, sub stereo, and DAW fix offsets.
 
-    Supports both static single-note rolling basslines and multi-note basslines: when `track_per_beat_f0`
-    is True, beats whose bass fundamental shifts more than 0.4 semitones away from `f0_hz` are analyzed
-    at their actual shifted pitch and summarized per note.
+    Supports 4-on-the-floor rolling 16th (`0.25`), offbeat 8th (`0.50`), and sustained sub (`0.125`)
+    bass patterns, plus multi-note basslines: when `track_per_beat_f0` is True, beats whose bass
+    fundamental shifts more than 0.4 semitones away from `f0_hz` are analyzed at their actual pitch.
     """
+    style_name, eff_frac = resolve_handoff_frac(bass_style=bass_style, handoff_frac=handoff_frac)
     k_st = ensure_stereo(k_lr)
     b_st = ensure_stereo(b_lr)
     n = min(len(k_st), len(b_st))
@@ -189,12 +221,24 @@ def analyze_kb_phase(
     kb_st = k_st + b_st
     sub_st = stereo_sub(kb_st, sr=sr)
 
-    primary_f0 = float(f0_hz) if f0_hz is not None else (estimate_f0_hz(bm, sr=sr) or estimate_f0_hz(km, sr=sr) or 49.0)
-    spb = 60.0 * sr / float(bpm)
-    q = int(round(spb * float(handoff_frac)))
-
     # Anchor kick onset strictly on solo kick stem (immune to louder basslines or limiter latency)
     k0 = detect_kick_beat_offset(k_st, bpm=bpm, sr=sr)
+    spb = 60.0 * sr / float(bpm)
+    q = int(round(spb * float(eff_frac)))
+
+    key_detected = f0_hz is None
+    if f0_hz is not None:
+        primary_f0 = float(f0_hz)
+    elif style_name == "rolling_16th":
+        primary_f0 = (
+            estimate_rolling16_f0_hz(bm, bpm=bpm, beat_offset=k0, sr=sr)
+            or estimate_f0_hz(bm, sr=sr)
+            or estimate_f0_hz(km, sr=sr)
+            or 49.0
+        )
+    else:
+        primary_f0 = estimate_f0_hz(bm, sr=sr) or estimate_f0_hz(km, sr=sr) or 49.0
+
     n_beats = int((n - k0) / spb)
     ho_n = int(round(0.080 * sr))
 
@@ -221,10 +265,13 @@ def analyze_kb_phase(
 
         beat_f0 = primary_f0
         if track_per_beat_f0:
-            # Inspect the bass-only second half of this beat to detect pitch shifts cleanly
-            b_mid = beat_start + int(round(0.45 * spb))
             b_next = min(n, beat_start + int(round(spb)))
-            est = estimate_f0_hz(bm[b_mid:b_next], sr=sr)
+            if style_name == "rolling_16th":
+                est = estimate_rolling16_f0_hz(bm[beat_start:b_next], bpm=bpm, beat_offset=0, sr=sr)
+            else:
+                # Inspect the bass-only second half of this beat to detect pitch shifts cleanly
+                b_mid = beat_start + int(round(0.45 * spb))
+                est = estimate_f0_hz(bm[b_mid:b_next], sr=sr)
             if est is not None:
                 semis = abs(12.0 * math.log2(est / primary_f0))
                 if semis > 0.40:
@@ -291,7 +338,87 @@ def analyze_kb_phase(
         sub_stereo=sub_st,
         per_note_phase_deg=per_note_summary,
         status=status,
+        bass_style=style_name,
+        handoff_frac=round(eff_frac, 4),
+        key_detected=key_detected,
     )
+
+
+def render_kb_preview_buffers(
+    k_lr: np.ndarray,
+    b_lr: np.ndarray,
+    bpm: float,
+    fix_nudge_ms: float,
+    sr: int = DEFAULT_SR,
+    n_bars: int = 2,
+) -> dict[str, np.ndarray]:
+    """Render seamless beat-locked, identically scaled loop buffers for live browser phase auditioning.
+
+    Produces four aligned stereo buffers (`original`, `fixed`, `kick`, `bass`) scaled by the exact
+    same linear gain factor so comparing Original vs. Phase-Fixed has zero loudness-bias cheating.
+    """
+    k_st = ensure_stereo(k_lr)
+    b_st = ensure_stereo(b_lr)
+    n = min(len(k_st), len(b_st))
+    k_st, b_st = k_st[:n], b_st[:n]
+
+    spb = 60.0 * sr / float(bpm)
+    k0 = detect_kick_beat_offset(k_st, bpm=bpm, sr=sr)
+    max_beats = max(1, int((n - k0) // spb))
+    use_beats = min(max_beats, max(1, int(n_bars) * 4))
+    loop_n = min(n - k0, int(round(use_beats * spb)))
+    if loop_n < 256:
+        k_loop = k_st.copy()
+        b_loop = b_st.copy()
+    else:
+        k_loop = k_st[k0:k0 + loop_n].copy()
+        b_loop = b_st[k0:k0 + loop_n].copy()
+
+    nudge_smp = int(round(float(fix_nudge_ms) * 1e-3 * sr))
+    # Circular shift keeps seamless beat-locked looping with zero boundary gap
+    b_fixed = np.roll(b_loop, nudge_smp, axis=0) if len(b_loop) > 0 else b_loop.copy()
+    orig_sum = k_loop + b_loop
+    fixed_sum = k_loop + b_fixed
+
+    # Apply tiny 0.5 ms edge fade on loop wrap to guarantee zero click on wrap
+    fade_n = min(len(k_loop) // 8, max(1, int(round(0.0005 * sr))))
+    if fade_n > 1:
+        fi = np.linspace(0.0, 1.0, fade_n)[:, None]
+        fo = np.linspace(1.0, 0.0, fade_n)[:, None]
+        for buf in (orig_sum, fixed_sum, k_loop, b_loop):
+            buf[:fade_n] *= fi
+            buf[-fade_n:] *= fo
+
+    # Shared linear scale so Original vs. Fixed never clips and has zero artificial makeup boost
+    pk = max(
+        float(np.max(np.abs(orig_sum))),
+        float(np.max(np.abs(fixed_sum))),
+        float(np.max(np.abs(k_loop))),
+        float(np.max(np.abs(b_loop))),
+        1e-9,
+    )
+    target_pk = 10.0 ** (-1.5 / 20.0)
+    scale = target_pk / pk
+    return {
+        "original": orig_sum * scale,
+        "fixed": fixed_sum * scale,
+        "kick": k_loop * scale,
+        "bass": b_loop * scale,
+    }
+
+
+def _peak_downsample(arr: np.ndarray, n_points: int) -> list[float]:
+    """Peak-preserving signed downsample so crisp 2–10 kHz kick clicks never alias away."""
+    m = len(arr)
+    pts = max(32, int(n_points))
+    if m <= pts:
+        return [round(float(v), 4) for v in arr]
+    edges = np.linspace(0, m, pts + 1, dtype=int)
+    out = np.empty(pts, dtype=np.float64)
+    for i in range(pts):
+        seg = arr[edges[i]:max(edges[i] + 1, edges[i + 1])]
+        out[i] = seg[int(np.argmax(np.abs(seg)))]
+    return [round(float(v), 4) for v in out]
 
 
 def extract_handoff_waveform(
@@ -301,11 +428,13 @@ def extract_handoff_waveform(
     sr: int = DEFAULT_SR,
     handoff_frac: float = 0.25,
     n_points: int = 360,
+    primary_f0_hz: float | None = None,
 ) -> dict:
     """Compute a beat-averaged zoomed mono waveform of Kick, Bass, and Sum across one full beat.
 
-    Returned arrays are normalized to the peak of `max(|k|, |b|, |k+b|)` and downsampled to
-    `n_points` for crisp PsyScope-style browser rendering around the `handoff_frac` boundary.
+    When `primary_f0_hz` is known on a multi-note bassline, averages only beats playing the primary
+    pitch (within ±0.4 semitones) so shifted bass notes don't destructively average into flat mush.
+    Uses peak-preserving signed downsampling so sharp kick click transients remain visible.
     """
     k_st = ensure_stereo(k_lr)
     b_st = ensure_stereo(b_lr)
@@ -325,8 +454,22 @@ def extract_handoff_waveform(
         s0 = k0 + int(round(bi * spb))
         if s0 + spb_i <= n:
             seg_k = km[s0:s0 + spb_i]
-            if float(np.max(np.abs(seg_k))) > 1e-4:
-                acc_k += seg_k
+            seg_b = bm[s0:s0 + spb_i]
+            if float(np.max(np.abs(seg_k))) <= 1e-4:
+                continue
+            if primary_f0_hz is not None:
+                est = estimate_f0_hz(seg_b[int(round(0.45 * spb_i)):], sr=sr)
+                if est is not None and abs(12.0 * math.log2(est / float(primary_f0_hz))) > 0.45:
+                    continue
+            acc_k += seg_k
+            acc_b += seg_b
+            used += 1
+    if used == 0:
+        # Fallback if pitch filter excluded all beats
+        for bi in range(n_beats):
+            s0 = k0 + int(round(bi * spb))
+            if s0 + spb_i <= n and float(np.max(np.abs(km[s0:s0 + spb_i]))) > 1e-4:
+                acc_k += km[s0:s0 + spb_i]
                 acc_b += bm[s0:s0 + spb_i]
                 used += 1
     if used == 0:
@@ -339,15 +482,15 @@ def extract_handoff_waveform(
     acc_sum = acc_k + acc_b
 
     scale = max(float(np.max(np.abs(acc_k))), float(np.max(np.abs(acc_b))), float(np.max(np.abs(acc_sum))), 1e-9)
-    idx = np.linspace(0, spb_i - 1, max(32, int(n_points)), dtype=int)
     beat_ms = 60000.0 / float(bpm)
-    t_ms = (idx / float(sr)) * 1000.0
+    pts = max(32, int(n_points))
+    t_ms = np.linspace(0.0, beat_ms, pts)
     return {
         "beat_ms": round(beat_ms, 2),
         "boundary_ms": round(beat_ms * float(handoff_frac), 2),
         "beats_averaged": used,
         "t_ms": [round(float(v), 2) for v in t_ms],
-        "kick": [round(float(v / scale), 4) for v in acc_k[idx]],
-        "bass": [round(float(v / scale), 4) for v in acc_b[idx]],
-        "sum": [round(float(v / scale), 4) for v in acc_sum[idx]],
+        "kick": _peak_downsample(acc_k / scale, pts),
+        "bass": _peak_downsample(acc_b / scale, pts),
+        "sum": _peak_downsample(acc_sum / scale, pts),
     }

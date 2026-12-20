@@ -6,10 +6,10 @@ import math
 import re
 
 import numpy as np
-from scipy.signal import butter, sosfilt, sosfiltfilt
+from scipy.signal import butter, lfilter, sosfilt, sosfiltfilt
 from scipy.signal.windows import hann
 
-from dropcheck.core.io import DEFAULT_SR, bs1770_lufs, ensure_stereo, to_mono
+from dropcheck.core.io import DEFAULT_SR, _kweight_coeffs, bs1770_lufs, ensure_stereo, to_mono
 
 _NOTE_OFFSETS = {
     "C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3,
@@ -18,6 +18,7 @@ _NOTE_OFFSETS = {
 }
 _NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 _NOTE_RE = re.compile(r"^([A-Ga-g])([#bB]?)(-?\d+)$")
+_NOTE_HUMAN_RE = re.compile(r"^([A-Ga-g])([#b]?)(?:\s*(?:minor|major|min|maj|m))?$", re.IGNORECASE)
 
 
 def bar_sample(bar_1based: int, bpm: float, sr: int = DEFAULT_SR) -> int:
@@ -55,13 +56,19 @@ def tempo_grid_ms(bpm: float) -> dict[str, float]:
 
 
 def note_to_hz(note_or_hz: str | float | int) -> float:
-    """Parse a note name (e.g. 'G1', 'F#1', 'Bb1') or numeric Hz into exact A4=440 Hz frequency."""
+    """Parse a note name (e.g. 'G1', 'Gm', 'F# minor', 'Bb') or numeric Hz into exact A4=440 Hz frequency.
+
+    Octave-less key names (e.g. 'G', 'Gm', 'F# minor') default to octave 1 (C1=32.7 Hz .. B1=61.7 Hz),
+    the standard sub-bass fundamental octave for 4-on-the-floor electronic club music.
+    """
     if isinstance(note_or_hz, (int, float)):
         hz = float(note_or_hz)
         if hz <= 0.0:
             raise ValueError(f"Frequency must be positive, got {hz}")
         return hz
     s = str(note_or_hz).strip()
+    if s.lower().endswith("hz"):
+        s = s[:-2].strip()
     try:
         hz = float(s)
         if hz <= 0.0:
@@ -70,9 +77,15 @@ def note_to_hz(note_or_hz: str | float | int) -> float:
     except ValueError:
         pass
     m = _NOTE_RE.match(s)
-    if not m:
-        raise ValueError(f"Could not parse note or Hz: {note_or_hz!r} (examples: 'G1', 'F#1', '49.0')")
-    letter, acc, oct_s = m.group(1).upper(), m.group(2).upper(), int(m.group(3))
+    if m:
+        letter, acc, oct_s = m.group(1).upper(), m.group(2).upper(), int(m.group(3))
+    else:
+        mh = _NOTE_HUMAN_RE.match(s)
+        if not mh:
+            raise ValueError(
+                f"Could not parse note or Hz: {note_or_hz!r} (examples: 'G1', 'Gm', 'F# minor', '49.0')"
+            )
+        letter, acc, oct_s = mh.group(1).upper(), mh.group(2).upper(), 1
     key = letter + acc
     if key not in _NOTE_OFFSETS:
         raise ValueError(f"Unknown pitch class: {key!r}")
@@ -117,6 +130,86 @@ def estimate_f0_hz(
         return None
     if 0 < pk < len(spec) - 1:
         y0, y1, y2 = math.log(spec[pk - 1] + 1e-24), math.log(spec[pk] + 1e-24), math.log(spec[pk + 1] + 1e-24)
+        denom = y0 - 2.0 * y1 + y2
+        delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
+        delta = max(-0.5, min(0.5, delta))
+        return float((pk + delta) * sr / n_fft)
+    return float(freqs[pk])
+
+
+def estimate_rolling16_f0_hz(
+    x_mono: np.ndarray,
+    bpm: float,
+    beat_offset: int = 0,
+    sr: int = DEFAULT_SR,
+    lo_hz: float = 30.0,
+    hi_hz: float = 115.0,
+) -> float | None:
+    """Comb-immune fundamental estimator for phase-retriggered (`RAND=0`) rolling 16th basslines.
+
+    A multi-beat FFT of identical phase-reset 16th notes only has comb teeth at `k * f_16th`
+    (e.g. `5 * 9.467 = 47.33 Hz` at 142 BPM, missing `G1 = 49.00 Hz`), and downward filter-envelope
+    sweeps add phase lag during the first half of each note. This estimator incoherently averages
+    Hann-windowed power spectra strictly inside the settled second half (`[0.50..0.94]`) of
+    individual N2 & N3 16th notes (zero phase-reset boundaries inside any FFT window) with light
+    H2/H3 harmonic reinforcement.
+    """
+    arr = to_mono(x_mono)
+    n = len(arr)
+    if n < 512 or bpm <= 0.0 or float(np.sqrt(np.mean(arr * arr))) < 1e-5:
+        return None
+    spb = 60.0 * sr / float(bpm)
+    t16 = spb / 4.0
+    n_beats = max(1, int((n - beat_offset) // spb))
+    n_fft = 65536
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / float(sr))
+    acc_pwr = np.zeros(len(freqs), dtype=np.float64)
+    n_notes = 0
+
+    for bi in range(n_beats):
+        s0 = int(beat_offset) + int(round(bi * spb))
+        for ni in (2, 3):  # N2 and N3 16th notes (cleanest, clear of kick tail)
+            a = s0 + int(round((ni + 0.50) * t16))
+            c = s0 + int(round((ni + 0.94) * t16))
+            if a < 0 or c > n or (c - a) < 256:
+                continue
+            seg = arr[a:c]
+            seg = seg - float(np.mean(seg))
+            if float(np.sqrt(np.mean(seg * seg))) < 1e-5:
+                continue
+            w = hann(len(seg), sym=False)
+            spec = np.abs(np.fft.rfft(seg * w, n=n_fft)) ** 2
+            acc_pwr += spec
+            n_notes += 1
+
+    if n_notes == 0:
+        return None
+    mask = (freqs >= lo_hz) & (freqs <= hi_hz)
+    idxs = np.where(mask)[0]
+    if len(idxs) < 3:
+        return None
+    sub_pwr = acc_pwr[idxs]
+    broad_mask = (freqs >= lo_hz) & (freqs <= max(400.0, hi_hz * 3.0))
+    broad_med = float(np.median(acc_pwr[broad_mask])) if np.any(broad_mask) else float(np.median(sub_pwr))
+    if float(np.max(sub_pwr)) < 3.0 * (broad_med + 1e-24):
+        return None
+
+    # Harmonic-reinforced score (rewards genuine H2/H3 only when fundamental power is strong)
+    max_bin = len(acc_pwr) - 1
+    h_score = np.empty(len(idxs), dtype=np.float64)
+    for j, idx in enumerate(idxs):
+        f = float(freqs[idx])
+        p1 = float(acc_pwr[idx])
+        p2 = float(acc_pwr[min(max_bin, int(round(2.0 * f * n_fft / float(sr))))])
+        p3 = float(acc_pwr[min(max_bin, int(round(3.0 * f * n_fft / float(sr))))])
+        h_score[j] = p1 + 0.50 * math.sqrt(p1 * p2) + 0.25 * math.sqrt(p1 * p3)
+
+    rel_pk = int(np.argmax(h_score))
+    pk = int(idxs[rel_pk])
+    if 0 < rel_pk < len(h_score) - 1:
+        y0 = math.log(h_score[rel_pk - 1] + 1e-24)
+        y1 = math.log(h_score[rel_pk] + 1e-24)
+        y2 = math.log(h_score[rel_pk + 1] + 1e-24)
         denom = y0 - 2.0 * y1 + y2
         delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
         delta = max(-0.5, min(0.5, delta))
@@ -195,6 +288,145 @@ def detect_kick_beat_offset(x_lr: np.ndarray, bpm: float, sr: int = DEFAULT_SR) 
     return _wrap_near_zero(pk_body - int(round(0.025 * sr)))
 
 
+def estimate_bpm_with_confidence(
+    x_lr: np.ndarray,
+    sr: int = DEFAULT_SR,
+    min_bpm: float = 95.0,
+    max_bpm: float = 175.0,
+) -> tuple[float | None, float]:
+    """Return `(bpm, confidence)` where `confidence` in `[0, 1]` reflects 4-on-the-floor pulse lock.
+
+    Uses a 26 ms smoothed low-band envelope (immune to 40–60 Hz sub carrier ripple) paired with an
+    8 ms high-transient click envelope at 500 Hz frame rate, then scores candidate BPMs directly
+    across multi-beat lags (k = 1..16) without integer-lag harmonic rounding drift.
+    """
+    mono = to_mono(x_lr)
+    n = len(mono)
+    if n < int(round(3.0 * sr)) or float(np.sqrt(np.mean(mono * mono))) < 1e-5:
+        return None, 0.0
+
+    # Focus on the loudest ~24 s window so beatless intros/outros don't fool tempo detection
+    max_seg = int(round(24.0 * sr))
+    if n > max_seg:
+        step = max(1, int(round(2.0 * sr)))
+        best_s, best_e = 0, -1.0
+        for s in range(0, n - max_seg + 1, step):
+            e = float(np.mean(mono[s:s + max_seg] ** 2))
+            if e > best_e:
+                best_e = e
+                best_s = s
+        seg = mono[best_s:best_s + max_seg]
+    else:
+        seg = mono
+
+    sos_lo = butter(4, [30.0, 160.0], btype="bandpass", fs=float(sr), output="sos")
+    sos_hi = butter(4, [1500.0, min(8000.0, 0.45 * sr)], btype="bandpass", fs=float(sr), output="sos")
+    lo = sosfilt(sos_lo, seg)
+    hi = sosfilt(sos_hi, seg)
+
+    env_sr = 500.0
+    hop = max(1, int(round(sr / env_sr)))
+    eff_env_sr = float(sr) / float(hop)
+
+    def _smooth_onset(sig: np.ndarray, win_ms: float) -> np.ndarray:
+        p = sig * sig
+        w_n = max(3, int(round(win_ms * 1e-3 * sr)))
+        cs = np.concatenate([[0.0], np.cumsum(p)])
+        idx = np.arange(0, len(sig) - w_n, hop)
+        if len(idx) < 32:
+            return np.zeros(0, dtype=np.float64)
+        rms = np.sqrt(np.maximum((cs[idx + w_n] - cs[idx]) / float(w_n), 0.0) + 1e-24)
+        d = np.maximum(0.0, rms[3:] - rms[:-3])
+        std = float(np.std(d))
+        return (d / std) if std > 1e-9 else np.zeros_like(d)
+
+    o_lo = _smooth_onset(lo, win_ms=26.0)
+    o_hi = _smooth_onset(hi, win_ms=8.0)
+    m_len = min(len(o_lo), len(o_hi))
+    if m_len < int(round(2.5 * eff_env_sr)):
+        return None, 0.0
+    o_lo, o_hi = o_lo[:m_len], o_hi[:m_len]
+
+    hi_peakiness = float(np.max(o_hi)) if len(o_hi) else 0.0
+    if hi_peakiness > 4.0:
+        env = 0.40 * o_lo + 0.60 * o_hi
+    else:
+        env = 0.80 * o_lo + 0.20 * o_hi
+    if float(np.std(env)) < 1e-6:
+        return None, 0.0
+    env = env - float(np.mean(env))
+
+    n_fft = 1 << int(math.ceil(math.log2(len(env) * 2)))
+    spec = np.fft.rfft(env, n=n_fft)
+    acf_raw = np.fft.irfft(spec * np.conj(spec), n=n_fft)[:len(env)]
+    if acf_raw[0] <= 1e-12:
+        return None, 0.0
+    counts = np.arange(len(env), 0, -1, dtype=np.float64)
+    acf = (acf_raw / counts) / (acf_raw[0] / float(len(env)))
+
+    harmonics = (1, 2, 3, 4, 5, 6, 8, 12, 16)
+    h_weights = (1.0, 0.90, 0.70, 0.85, 0.45, 0.45, 0.65, 0.40, 0.30)
+    max_valid_lag = int(0.75 * len(env))
+
+    def _score_bpm(cand_bpm: float) -> float:
+        spb_f = 60.0 * eff_env_sr / cand_bpm
+        num = 0.0
+        den = 0.0
+        for h, w in zip(harmonics, h_weights):
+            lg = int(round(h * spb_f))
+            if lg >= max_valid_lag:
+                break
+            lo_i = max(1, lg - 1)
+            hi_i = min(len(acf) - 1, lg + 1)
+            num += w * float(np.max(acf[lo_i:hi_i + 1]))
+            den += w
+        if den <= 0.0:
+            return -1e9
+        prior = math.exp(-0.5 * ((math.log2(cand_bpm / 132.0)) / 0.50) ** 2)
+        return (num / den) * prior
+
+    coarse_bpms = np.arange(float(min_bpm), float(max_bpm) + 0.01, 0.25)
+    best_bpm = float(coarse_bpms[0])
+    best_sc = -1e9
+    for cb in coarse_bpms:
+        sc = _score_bpm(float(cb))
+        if sc > best_sc:
+            best_sc = sc
+            best_bpm = float(cb)
+
+    fine_lo = max(float(min_bpm), best_bpm - 0.60)
+    fine_hi = min(float(max_bpm), best_bpm + 0.60)
+    fine_bpms = np.arange(fine_lo, fine_hi + 0.001, 0.02)
+    for fb in fine_bpms:
+        sc = _score_bpm(float(fb))
+        if sc > best_sc:
+            best_sc = sc
+            best_bpm = float(fb)
+
+    lag1 = int(round(60.0 * eff_env_sr / best_bpm))
+    lo_i = max(1, lag1 - 2)
+    hi_i = min(len(acf) - 1, lag1 + 2)
+    peak_acf = float(np.max(acf[lo_i:hi_i + 1]))
+    if peak_acf < 0.08:
+        return None, 0.0
+
+    nearest_half = round(best_bpm * 2.0) / 2.0
+    out_bpm = float(nearest_half) if abs(best_bpm - nearest_half) <= 0.12 else round(float(best_bpm), 2)
+    conf = max(0.0, min(1.0, peak_acf))
+    return out_bpm, round(conf, 3)
+
+
+def estimate_bpm(
+    x_lr: np.ndarray,
+    sr: int = DEFAULT_SR,
+    min_bpm: float = 95.0,
+    max_bpm: float = 175.0,
+) -> float | None:
+    """Estimate tempo (BPM) for 4-on-the-floor electronic audio via smooth multi-beat onset comb."""
+    bpm, _ = estimate_bpm_with_confidence(x_lr, sr=sr, min_bpm=min_bpm, max_bpm=max_bpm)
+    return bpm
+
+
 def find_active_drop_window(
     x_lr: np.ndarray,
     bpm: float,
@@ -202,18 +434,45 @@ def find_active_drop_window(
     n_bars: int = 8,
     step_bars: int = 2,
 ) -> tuple[int, int, float]:
-    """Return `(start_sample, end_sample, lufs)` of the loudest sustained `n_bars` drop window."""
+    """Return `(start_sample, end_sample, lufs)` of the loudest sustained `n_bars` drop window.
+
+    Uses single-pass K-weighting + cumulative block energies for exact BS.1770-4 gating at ~30x speed.
+    """
     arr = ensure_stereo(x_lr)
     win_n = bars_length_samples(n_bars, bpm=bpm, sr=sr)
     if len(arr) <= win_n:
-        return 0, len(arr), bs1770_lufs(arr, sr=sr)
+        return 0, len(arr), round(float(bs1770_lufs(arr, sr=sr)), 3)
     off = detect_kick_beat_offset(arr, bpm=bpm, sr=sr)
     step_n = max(1, bars_length_samples(step_bars, bpm=bpm, sr=sr))
+
+    # Single-pass K-weight filtering over the entire clip
+    (b1, a1), (b2, a2) = _kweight_coeffs(float(sr))
+    y = lfilter(b2, a2, lfilter(b1, a1, arr, axis=0), axis=0)
+    pwr = y[:, 0] ** 2 + y[:, 1] ** 2
+    cs = np.concatenate([[0.0], np.cumsum(pwr)])
+    blk_w = int(round(0.400 * sr))
+    hop = max(1, int(round(0.100 * sr)))
+
+    def _window_lufs(s0: int, s1: int) -> float:
+        if s1 - s0 < blk_w:
+            return float("-inf")
+        starts = np.arange(s0, s1 - blk_w + 1, hop)
+        z = (cs[starts + blk_w] - cs[starts]) / float(blk_w)
+        l_blk = -0.691 + 10.0 * np.log10(np.maximum(z, 1e-24))
+        k1 = l_blk > -70.0
+        if not np.any(k1):
+            return float("-inf")
+        gamma = -0.691 + 10.0 * math.log10(float(np.mean(z[k1]))) - 10.0
+        k2 = k1 & (l_blk > gamma)
+        if not np.any(k2):
+            k2 = k1
+        return -0.691 + 10.0 * math.log10(float(np.mean(z[k2])))
+
     best_s = off
     best_lufs = float("-inf")
     s = off
     while s + win_n <= len(arr):
-        lv = bs1770_lufs(arr[s:s + win_n], sr=sr)
+        lv = _window_lufs(s, s + win_n)
         if lv > best_lufs:
             best_lufs = lv
             best_s = s

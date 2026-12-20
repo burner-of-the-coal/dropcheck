@@ -15,7 +15,7 @@ from dropcheck.core.beatgrid import tempo_grid_ms
 from dropcheck.core.blind_ab import create_blind_session, reveal_blind_session
 from dropcheck.core.diff import diff_audits
 from dropcheck.core.master_qc import check_release_readiness
-from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit
+from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit, run_quick_master_check
 
 _MCP_INSTRUCTIONS = (
     "dropcheck provides truth-tested physical audio measurements for electronic music mixing and mastering. "
@@ -55,21 +55,41 @@ def build_mcp_server():
         return _stamp(tempo_grid_ms(bpm))
 
     @mcp.tool()
+    def quick_master_check(
+        master_path: str,
+        target: str = "distrokid",
+        bpm: Optional[float] = None,
+        refs_dir: Optional[str] = None,
+        check_codecs: bool = True,
+    ) -> dict:
+        """Stereo-first single-file QC: Streaming/Club engineering guidelines (AAC 256k + Ogg Vorbis 160k + Opus 160k round-trip), streaming turn-down, 20-100 Hz mono sub safety, discontinuity outro check, 16-band tonal balance, optional ref diff, and plain-English fixes."""
+        res = run_quick_master_check(
+            master_path=Path(master_path).expanduser(),
+            target=target,
+            bpm=bpm,
+            refs_dir=Path(refs_dir).expanduser() if refs_dir else None,
+            check_codecs=check_codecs,
+        )
+        return _stamp(res)
+
+    @mcp.tool()
     def analyze_kb_phase(
         kick_path: str,
         bass_path: str,
-        bpm: float,
+        bpm: Optional[float] = None,
         key: Optional[str] = None,
+        bass_style: str = "rolling_16th",
         drop_bar: Optional[int] = None,
         drop_bars: int = 8,
         refs_dir: Optional[str] = None,
     ) -> dict:
-        """Measure Kick+Bass handoff phase (deg), 80 ms sum gain (dB), multi-note bass phase, sub stereo, and exact DAW nudge/phase fix."""
+        """Measure Kick+Bass handoff phase (deg), 80 ms sum gain (dB), multi-note bass phase, sub stereo, and exact DAW nudge/phase fix. Supports rolling_16th, offbeat_8th, and sustained_sub."""
         res = run_kb_check(
             kick_path=Path(kick_path).expanduser(),
             bass_path=Path(bass_path).expanduser(),
             bpm=bpm,
             key=key,
+            bass_style=bass_style,
             drop_bar=drop_bar,
             drop_bars=drop_bars,
             refs_dir=Path(refs_dir).expanduser() if refs_dir else None,
@@ -79,10 +99,12 @@ def build_mcp_server():
 
     @mcp.tool()
     def audit_mix(
-        bpm: float,
+        bpm: Optional[float] = None,
         stems_dir: Optional[str] = None,
         master_path: Optional[str] = None,
         premaster_path: Optional[str] = None,
+        role_overrides: Optional[dict[str, str]] = None,
+        bass_style: str = "rolling_16th",
         key: Optional[str] = None,
         drop_bar: Optional[int] = None,
         drop_bars: int = 8,
@@ -97,6 +119,8 @@ def build_mcp_server():
             stems_dir=Path(stems_dir).expanduser() if stems_dir else None,
             master_path=Path(master_path).expanduser() if master_path else None,
             premaster_path=Path(premaster_path).expanduser() if premaster_path else None,
+            role_overrides=role_overrides,
+            bass_style=bass_style,
             key=key,
             drop_bar=drop_bar,
             drop_bars=drop_bars,
@@ -120,7 +144,7 @@ def build_mcp_server():
         target: str = "distrokid",
         check_codecs: bool = True,
     ) -> dict:
-        """Verify final master readiness for 'distrokid' (-1.0 dBTP + AAC 256k & Opus 160k transcode clip check) or 'club' (-0.5 dBTP lossless)."""
+        """Verify master against Streaming (-1.0 dBTP engineering guideline + AAC 256k / Ogg Vorbis 160k / Opus 160k round-trip clip check) or Club (-0.5 dBTP lossless guideline)."""
         res = check_release_readiness(
             Path(master_path).expanduser(),
             target=target,
@@ -132,13 +156,13 @@ def build_mcp_server():
     def create_blind_ab(
         track_paths: list[str],
         out_dir: str,
-        bpm: float = 142.0,
+        bpm: Optional[float] = None,
         mode: str = "linear115",
         clip_bars: int = 8,
         seed: Optional[int] = None,
     ) -> dict:
-        """Create a shuffled, drop-anchored, pure-linear loudness-matched blind A/B folder + scan WAV (zero spoilers returned)."""
-        tracks: list[tuple[str, Path, float]] = []
+        """Create a shuffled, drop-anchored, pure-linear loudness-matched blind A/B folder + scan WAV (zero spoilers returned). Omit bpm to auto-detect tempo per track."""
+        tracks: list[tuple[str, Path, float | None]] = []
         for raw in track_paths:
             p = Path(raw).expanduser()
             if p.is_dir():

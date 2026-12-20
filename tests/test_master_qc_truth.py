@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
+import threading
+import time
 
 import numpy as np
+import pytest
 
 from dropcheck.core.beatgrid import bar_sample, tempo_grid_ms
-from dropcheck.core.io import write_pcm24_wav
+from dropcheck.core.cancel import CancelToken, JobCancelledError, bind_cancel_token
+from dropcheck.core.io import run_subprocess, write_pcm24_wav
 from dropcheck.core.master_qc import (
     audit_predrop_vacuum,
     check_release_readiness,
     detect_boundary_seams,
+    detect_outro_abrupt_exit,
     detect_unfade_exits,
     measure_limiter_gr,
     measure_schroeder_rt60,
@@ -131,7 +138,13 @@ def test_distrokid_release_readiness_pass_and_fail(tmp_path):
     assert r_ok["passed"] is True
     assert r_ok["checks"]["true_peak_within_ceiling"] is True
     assert r_ok["checks"]["aac_256k_no_clip"] is True
+    assert r_ok["checks"]["vorbis_160k_no_clip"] is True
     assert r_ok["checks"]["opus_160k_no_clip"] is True
+    labels_joined = " | ".join(g["label"] for g in r_ok["gate_details"])
+    assert "AAC 256k" in labels_joined
+    assert "Ogg Vorbis 160k" in labels_joined
+    assert "Opus 160k" in labels_joined
+    assert "Spotify Opus" not in labels_joined
 
     # 2. Hot square-clipped master peaking at 0.0 dBFS (fails DistroKid -1.0 dBTP & AAC/Opus!)
     hot_sig = np.clip(2.0 * np.sin(2.0 * math.pi * 100.0 * t), -0.9999, 0.9999) * env
@@ -140,3 +153,158 @@ def test_distrokid_release_readiness_pass_and_fail(tmp_path):
     r_hot = check_release_readiness(p_hot, target="distrokid", sr=SR, check_codecs=True)
     assert r_hot["passed"] is False
     assert r_hot["checks"]["true_peak_within_ceiling"] is False
+    # Human-readable gate details exist for every gate
+    assert len(r_hot["gate_details"]) == len(r_hot["checks"])
+    assert all("_" not in g["label"] for g in r_hot["gate_details"])
+
+    # 3. Clean short loop (< 30s) without silent outro should NOT falsely fail clean_outro_tail!
+    loop_sig = amp_ok * (0.7 * np.sin(2.0 * math.pi * 60.0 * t) + 0.3 * np.sin(2.0 * math.pi * 1000.0 * t))
+    loop_sig[:480] *= np.linspace(0.0, 1.0, 480)
+    loop_sig[-480:] *= np.linspace(1.0, 0.0, 480)
+    p_loop = tmp_path / "short_drop_loop.wav"
+    write_pcm24_wav(p_loop, np.column_stack([loop_sig, loop_sig]), sr=SR)
+    r_loop = check_release_readiness(p_loop, target="distrokid", sr=SR, check_codecs=False)
+    assert r_loop["outro_check_applicable"] is False
+    assert r_loop["checks"]["clean_outro_tail"] is True
+    assert r_loop["passed"] is True
+
+    # 4. Club mode skips lossy AAC/Opus transcoding (Club WAVs are lossless!)
+    r_club = check_release_readiness(p_ok, target="club", sr=SR, check_codecs=True)
+    assert r_club["passed"] is True
+    assert r_club["codecs_checked"] is False
+    assert r_club["codec_roundtrip_tp_dbtp"]["aac_256k"] is None
+
+    # 5. Real-world psybient calibration (e.g. Shpongle Falls): mono 60 Hz sub + stereo 130 Hz warm percussion + -44 dBFS ambient tail PASSES!
+    n32 = 32 * SR
+    t32 = np.arange(n32, dtype=np.float64) / SR
+    body = np.ones(n32, dtype=np.float64)
+    body[:480] = np.linspace(0.0, 1.0, 480)
+    # Quiet -44 dBFS ambient tail for final 2.5 s (sub_m+perc RMS is ~-15 dBFS, so -29 dB gain -> ~-44 dBFS!)
+    tail_amp = 10.0 ** (-29.0 / 20.0)
+    body[int(29.0 * SR):int(29.5 * SR)] = np.linspace(1.0, tail_amp, int(0.5 * SR))
+    body[int(29.5 * SR):] = tail_amp
+    sub_m = 0.25 * np.sin(2.0 * math.pi * 60.0 * t32)
+    perc_l = 0.06 * np.sin(2.0 * math.pi * 130.0 * t32)
+    perc_r = 0.06 * np.cos(2.0 * math.pi * 130.0 * t32)
+    psybient = np.column_stack([(sub_m + perc_l) * body, (sub_m + perc_r) * body])
+    p_psy = tmp_path / "psybient_album.wav"
+    write_pcm24_wav(p_psy, psybient, sr=SR)
+    r_psy = check_release_readiness(p_psy, target="distrokid", sr=SR, check_codecs=False)
+    assert r_psy["passed"] is True
+    assert r_psy["checks"]["sub_mono_safe"] is True
+    assert r_psy["checks"]["clean_outro_tail"] is True
+    assert r_psy["outro_quiet_ambience"] is True
+
+    # 6. Truly broken inverted 55 Hz stereo sub MUST still fail sub_mono_safe!
+    bad_sub = 0.3 * np.sin(2.0 * math.pi * 55.0 * t) * env
+    p_bad_sub = tmp_path / "inverted_sub.wav"
+    write_pcm24_wav(p_bad_sub, np.column_stack([bad_sub, -bad_sub]), sr=SR)
+    r_bad_sub = check_release_readiness(p_bad_sub, target="distrokid", sr=SR, check_codecs=False)
+    assert r_bad_sub["checks"]["sub_mono_safe"] is False
+    assert r_bad_sub["sub_mono_tier"] == "fail"
+    assert r_bad_sub["passed"] is False
+
+
+def test_sub_mono_safe_calibrated_tiers(tmp_path):
+    n = 4 * SR
+    t = np.arange(n, dtype=np.float64) / SR
+    env = np.ones(n, dtype=np.float64)
+    env[:480] = np.linspace(0.0, 1.0, 480)
+    env[-480:] = np.linspace(1.0, 0.0, 480)
+
+    # 1. Wide 24-bit remaster style: ~-0.38 dB mono loss (Side/Mid ~ -10.4 dB) -> PASS with 'warn' warmth tier
+    mid = 0.35 * np.sin(2.0 * math.pi * 55.0 * t) * env
+    side = (0.35 * (10.0 ** (-10.4 / 20.0))) * np.cos(2.0 * math.pi * 55.0 * t) * env
+    p_warm = tmp_path / "warm_remaster.wav"
+    write_pcm24_wav(p_warm, np.column_stack([mid + side, mid - side]), sr=SR)
+    r_warm = check_release_readiness(p_warm, target="distrokid", sr=SR, check_codecs=False)
+    assert r_warm["sub_mono_tier"] == "warn"
+    assert r_warm["checks"]["sub_mono_safe"] is True
+    assert r_warm["passed"] is True
+
+    # 2. Sub-free ambient pad (2 kHz only, no 20-100 Hz energy) -> 'no_sub', PASS
+    pad_l = 0.2 * np.sin(2.0 * math.pi * 2000.0 * t) * env
+    pad_r = 0.2 * np.cos(2.0 * math.pi * 2000.0 * t) * env
+    p_nosub = tmp_path / "ambient_nosub.wav"
+    write_pcm24_wav(p_nosub, np.column_stack([pad_l, pad_r]), sr=SR)
+    r_nosub = check_release_readiness(p_nosub, target="distrokid", sr=SR, check_codecs=False)
+    assert r_nosub["sub_mono_tier"] == "no_sub"
+    assert r_nosub["checks"]["sub_mono_safe"] is True
+
+    # 3. Genuine mono-collapse danger: ~-1.6 dB mono loss (Side/Mid ~ -3.5 dB) -> FAIL
+    side_bad = (0.35 * (10.0 ** (-3.5 / 20.0))) * np.cos(2.0 * math.pi * 55.0 * t) * env
+    p_bad = tmp_path / "wide_cancel_sub.wav"
+    write_pcm24_wav(p_bad, np.column_stack([mid + side_bad, mid - side_bad]), sr=SR)
+    r_bad = check_release_readiness(p_bad, target="distrokid", sr=SR, check_codecs=False)
+    assert r_bad["sub_mono_tier"] == "fail"
+    assert r_bad["checks"]["sub_mono_safe"] is False
+    assert r_bad["passed"] is False
+
+
+def test_outro_abrupt_exit_detector_truth(tmp_path):
+    # Full 32s tracks so outro check is active in streaming ('distrokid') mode
+    n32 = 32 * SR
+    t32 = np.arange(n32, dtype=np.float64) / SR
+    base = 0.25 * np.sin(2.0 * math.pi * 220.0 * t32)  # ~ -15 dBFS RMS
+    base[:480] *= np.linspace(0.0, 1.0, 480)
+
+    # 1. Loud smooth reverb fade-out: last-2s RMS is ~-18 dBFS (> -28 dBFS!), smooth 120 ms cosine fade to 0 -> PASS!
+    smooth = base.copy()
+    fn = int(round(0.120 * SR))
+    smooth[-fn:] *= 0.5 * (1.0 + np.cos(math.pi * np.linspace(0.0, 1.0, fn)))
+    d_smooth = detect_outro_abrupt_exit(np.column_stack([smooth, smooth]), sr=SR)
+    assert d_smooth["abrupt_exit"] is False
+    p_smooth = tmp_path / "loud_smooth_fade.wav"
+    write_pcm24_wav(p_smooth, np.column_stack([smooth, smooth]), sr=SR)
+    r_smooth = check_release_readiness(p_smooth, target="distrokid", sr=SR, check_codecs=False)
+    assert r_smooth["outro_last2s_rms_dbfs"] > -28.0  # would have false-failed under v0.3.1!
+    assert r_smooth["checks"]["clean_outro_tail"] is True
+    assert r_smooth["passed"] is True
+
+    # 2. True hard cut at EOF (no fade-out at all!) -> FAIL!
+    d_eof = detect_outro_abrupt_exit(np.column_stack([base, base]), sr=SR)
+    assert d_eof["abrupt_exit"] is True
+    assert d_eof["reason"] == "hard_cut_at_eof"
+    p_eof = tmp_path / "hard_cut_eof.wav"
+    write_pcm24_wav(p_eof, np.column_stack([base, base]), sr=SR)
+    r_eof = check_release_readiness(p_eof, target="distrokid", sr=SR, check_codecs=False)
+    assert r_eof["checks"]["clean_outro_tail"] is False
+    assert r_eof["passed"] is False
+
+    # 3. True internal hard cut leaving 500 ms of digital zeros -> FAIL!
+    internal = base.copy()
+    internal[-int(0.5 * SR):] = 0.0
+    d_int = detect_outro_abrupt_exit(np.column_stack([internal, internal]), sr=SR)
+    assert d_int["abrupt_exit"] is True
+    assert d_int["reason"] == "hard_cut_before_silence"
+
+
+def test_cancel_token_kills_running_subprocess():
+    tok = CancelToken()
+    exc_box: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            with bind_cancel_token(tok):
+                run_subprocess([sys.executable, "-c", "import time; time.sleep(30)"], text=True, check=True)
+        except BaseException as exc:
+            exc_box.append(exc)
+
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    pids: list[int] = []
+    for _ in range(100):
+        pids = tok.active_pids()
+        if pids:
+            break
+        time.sleep(0.02)
+    assert len(pids) == 1
+    pid = pids[0]
+
+    killed = tok.cancel()
+    assert killed == 1
+    th.join(timeout=2.0)
+    assert not th.is_alive()
+    assert len(exc_box) == 1 and isinstance(exc_box[0], JobCancelledError)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

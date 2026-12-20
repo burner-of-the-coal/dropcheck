@@ -61,14 +61,36 @@ def test_k0_over_b23_tracks_kick_gain_linearly():
 def test_ref_comparison_and_prescriptions_flag_planted_imbalances():
     ref1 = measure_drop_telemetry(_synth_groove(bpm=138.0, kick_gain_db=+3.0, hi_gain_db=-14.0, sub_38_db=-45.0), bpm=138.0, sr=SR, aligned_beat0=True)
     ref2 = measure_drop_telemetry(_synth_groove(bpm=144.0, kick_gain_db=+3.0, hi_gain_db=-14.0, sub_38_db=-45.0), bpm=144.0, sr=SR, aligned_beat0=True)
+    ref3 = measure_drop_telemetry(_synth_groove(bpm=140.0, kick_gain_db=+3.0, hi_gain_db=-14.0, sub_38_db=-45.0), bpm=140.0, sr=SR, aligned_beat0=True)
     # Target has weaker kick (-3 dB), darker highs (-6 dB), and bloated 40 Hz sub!
     tgt = measure_drop_telemetry(_synth_groove(bpm=142.0, kick_gain_db=0.0, hi_gain_db=-20.0, sub_38_db=-8.0), bpm=142.0, sr=SR, aligned_beat0=True)
-    cmp = compare_to_references(tgt, {"ref1": ref1, "ref2": ref2})
-    assert cmp["spec_16band_diff_db"]["36-45"] > 3.0
-    assert cmp["spec_16band_diff_db"]["3200-6000"] < -3.0
-    assert cmp["k0_over_b23_db"]["delta"] < -2.0
 
-    rxs = generate_prescriptions({"ref_comparison": cmp})
-    cats = {r["category"] for r in rxs}
-    assert "spectral_balance" in cats
-    assert "groove_punch" in cats
+    # With 1-2 refs: softened strictly to informational INFO (no strong prescriptive WARN EQ cuts!)
+    cmp2 = compare_to_references(tgt, {"ref1": ref1, "ref2": ref2})
+    assert cmp2["spec_16band_diff_db"]["36-45"] > 3.0
+    assert cmp2["spec_16band_diff_db"]["3200-6000"] < -3.0
+    assert cmp2["k0_over_b23_db"]["delta"] < -2.0
+    rxs2 = generate_prescriptions({"ref_comparison": cmp2})
+    assert all(r["severity"] == "INFO" for r in rxs2 if r["category"] in ("spectral_balance", "groove_punch"))
+
+    # With >= 3 refs: upgrades to prescriptive WARN for sub bloat & weak K0/B23 punch
+    cmp3 = compare_to_references(tgt, {"ref1": ref1, "ref2": ref2, "ref3": ref3})
+    rxs3 = generate_prescriptions({"ref_comparison": cmp3})
+    by_cat3 = {r["category"]: r["severity"] for r in rxs3}
+    assert by_cat3.get("groove_punch") == "WARN"
+    assert any(r["category"] == "spectral_balance" and r["severity"] == "WARN" for r in rxs3)
+
+
+def test_stem_sum_approx_limiter_prescription_label():
+    rxs_approx = generate_prescriptions({
+        "limiter_gr": {"peak_gr_db": 4.2, "rms_gr_db": 0.9, "source": "stem_sum_approx"},
+    })
+    assert len(rxs_approx) == 1
+    assert "Approx." in rxs_approx[0]["target"]
+    assert "approximate" in rxs_approx[0]["title"].lower()
+
+    rxs_exact = generate_prescriptions({
+        "limiter_gr": {"peak_gr_db": 4.2, "rms_gr_db": 0.9, "source": "explicit_premaster"},
+    })
+    assert len(rxs_exact) == 1
+    assert rxs_exact[0]["target"] == "Master Limiter"
