@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dropcheck"
+version = "0.1.0"
+description = "Truth-tested acoustic forensics, blind A/B listening studio, and release QC for electronic music producers."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Gergo Szenegeto" },
+]
+keywords = ["audio", "dsp", "mixing", "mastering", "psytrance", "techno", "phase", "loudness", "blind-ab"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "typer>=0.12",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+ui = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+mcp = [
+    "mcp>=1.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+dropcheck = "dropcheck.cli.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dropcheck"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

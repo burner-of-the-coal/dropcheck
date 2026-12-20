@@ -1,0 +1,294 @@
+"""Kick-bass phase handoff, cancellation, and sub-bass stereo coherence forensics.
+
+Core formulas (`stereo_sub`, `kb_cancellation_db`, `handoff_phase_deg`) follow the exact
+closed-form definitions verified by mutation + analytical truth tests.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+
+import numpy as np
+from scipy.signal import butter, sosfiltfilt
+from scipy.signal.windows import hann
+
+from dropcheck.core.beatgrid import detect_kick_beat_offset, estimate_f0_hz, hz_to_note
+from dropcheck.core.io import DEFAULT_SR, ensure_stereo, to_mono
+
+_SILENCE_RMS = 1e-12
+_PWR_FLOOR = 1e-24
+_PHASE_MIN_AMP = 1e-12
+
+
+def _bandpass(x: np.ndarray, sr: int, lo_hz: float, hi_hz: float, order: int = 4) -> np.ndarray:
+    if not (0.0 < lo_hz < hi_hz < 0.5 * sr):
+        raise ValueError(f"Invalid band ({lo_hz}, {hi_hz}) for sr={sr}")
+    sos = butter(int(order), [lo_hz, hi_hz], btype="bandpass", fs=float(sr), output="sos")
+    arr = np.asarray(x, dtype=np.float64)
+    padlen = min(3 * (2 * len(sos) + 1), max(0, arr.shape[0] - 2))
+    if padlen < 3:
+        raise ValueError(f"Array too short for zero-phase filtering: {arr.shape[0]}")
+    return sosfiltfilt(sos, arr, axis=0, padlen=padlen)
+
+
+def stereo_sub(
+    x_lr: np.ndarray,
+    sr: int = DEFAULT_SR,
+    band: tuple[float, float] = (20.0, 150.0),
+) -> dict[str, float | None]:
+    """Band-limited stereo coherence, side-to-mid ratio, L/R balance, and mono-sum loss."""
+    arr = np.asarray(x_lr, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        raise ValueError(f"Expected (N, 2) stereo array, got shape {arr.shape}")
+    if arr.shape[0] < 16:
+        raise ValueError(f"Array too short for zero-phase filtering: {arr.shape[0]}")
+    y = _bandpass(arr, sr, band[0], band[1], order=4)
+    left, right = y[:, 0], y[:, 1]
+    l_p = float(np.mean(left * left))
+    r_p = float(np.mean(right * right))
+    mid = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+    mid_p = float(np.mean(mid * mid))
+    side_p = float(np.mean(side * side))
+    mid_rms = math.sqrt(mid_p)
+    side_rms = math.sqrt(side_p)
+    if max(math.sqrt(l_p), math.sqrt(r_p)) <= _SILENCE_RMS:
+        return {
+            "corr": None,
+            "side_to_mid_db": None,
+            "lr_diff_db": None,
+            "mono_loss_db": None,
+            "mid_rms": mid_rms,
+            "side_rms": side_rms,
+        }
+    denom = math.sqrt(l_p * r_p)
+    corr = float(np.mean(left * right) / denom) if denom > _PWR_FLOOR else 0.0
+    corr = max(-1.0, min(1.0, corr))
+    side_to_mid_db = 10.0 * math.log10(max(side_p, _PWR_FLOOR) / max(mid_p, _PWR_FLOOR))
+    lr_diff_db = 10.0 * math.log10(max(l_p, _PWR_FLOOR) / max(r_p, _PWR_FLOOR))
+    lr_avg_p = 0.5 * (l_p + r_p)
+    mono_loss_db = 10.0 * math.log10(max(mid_p, _PWR_FLOOR) / max(lr_avg_p, _PWR_FLOOR))
+    return {
+        "corr": round(corr, 6),
+        "side_to_mid_db": round(side_to_mid_db, 2),
+        "lr_diff_db": round(lr_diff_db, 2),
+        "mono_loss_db": round(mono_loss_db, 3),
+        "mid_rms": mid_rms,
+        "side_rms": side_rms,
+    }
+
+
+def kb_cancellation_db(
+    k: np.ndarray,
+    b: np.ndarray,
+    sr: int = DEFAULT_SR,
+    band: tuple[float, float] = (20.0, 150.0),
+) -> float | None:
+    """Kick+bass coherent sum vs incoherent power sum inside `band`, in dB.
+
+    For equal-level sines separated by phase `phi`, equals `10 * log10(1 + cos(phi))`.
+    """
+    ka = np.asarray(k, dtype=np.float64)
+    ba = np.asarray(b, dtype=np.float64)
+    if ka.ndim != 1 or ba.ndim != 1 or ka.shape[0] != ba.shape[0]:
+        raise ValueError(f"Expected equal-length 1D arrays, got {ka.shape} and {ba.shape}")
+    if ka.shape[0] < 16:
+        raise ValueError(f"Array too short for zero-phase filtering: {ka.shape[0]}")
+    kf = _bandpass(ka, sr, band[0], band[1], order=4)
+    bf = _bandpass(ba, sr, band[0], band[1], order=4)
+    p_incoh = float(np.mean(kf * kf)) + float(np.mean(bf * bf))
+    if p_incoh <= _PWR_FLOOR:
+        return None
+    p_sum = float(np.mean((kf + bf) * (kf + bf)))
+    return 10.0 * math.log10(max(p_sum, _PWR_FLOOR) / p_incoh)
+
+
+def handoff_phase_deg(
+    k: np.ndarray,
+    b: np.ndarray,
+    sr: int,
+    boundary: int,
+    f0_hz: float,
+    win_periods: float = 3.0,
+) -> float | None:
+    """Signed phase difference (bass minus kick) at `f0_hz` around sample `boundary`, in (-180, 180] deg.
+
+    Uses a Hann-windowed single-frequency DFT centered on `boundary` spanning `win_periods` of `f0_hz`.
+    Immune to earlier kick pitch chirp when `boundary` sits at kick-tail -> bass handoff (~1/16th beat).
+    """
+    ka = np.asarray(k, dtype=np.float64)
+    ba = np.asarray(b, dtype=np.float64)
+    if ka.ndim != 1 or ba.ndim != 1 or ka.shape[0] != ba.shape[0]:
+        raise ValueError(f"Expected equal-length 1D arrays, got {ka.shape} and {ba.shape}")
+    if f0_hz <= 0.0 or sr <= 0.0 or win_periods <= 0.0:
+        raise ValueError(f"f0_hz, sr, win_periods must be positive: {f0_hz}, {sr}, {win_periods}")
+    win_n = max(4, int(round(win_periods * sr / float(f0_hz))))
+    half = win_n // 2
+    i0 = max(0, int(boundary) - half)
+    i1 = min(ka.shape[0], i0 + win_n)
+    if i1 - i0 < 4:
+        raise ValueError(f"Handoff window around {boundary} is too short ({i1 - i0})")
+    kw = ka[i0:i1]
+    bw = ba[i0:i1]
+    w = hann(i1 - i0, sym=False)
+    t = (np.arange(i0, i1, dtype=np.float64) - float(boundary)) / float(sr)
+    kern = w * np.exp(-2j * np.pi * float(f0_hz) * t)
+    w_sum = float(np.sum(w))
+    zk = np.sum(kw * kern) / w_sum
+    zb = np.sum(bw * kern) / w_sum
+    if abs(zk) <= _PHASE_MIN_AMP or abs(zb) <= _PHASE_MIN_AMP:
+        return None
+    deg = math.degrees(math.atan2((zb * np.conj(zk)).imag, (zb * np.conj(zk)).real))
+    return 180.0 if deg <= -180.0 + 1e-9 else float(deg)
+
+
+@dataclass(frozen=True)
+class PhaseDiagnostic:
+    bpm: float
+    primary_f0_hz: float
+    primary_note: str
+    beats_analyzed: int
+    handoff_phase_deg: float
+    handoff_phase_signed_deg: float
+    handoff_phase_max_deg: float
+    handoff_cancel_80ms_db: float
+    kb_cancel_full_db: float
+    fix_shift_deg: float
+    fix_nudge_ms: float
+    sub_stereo: dict[str, float | None]
+    per_note_phase_deg: dict[str, dict[str, float | int]]
+    status: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def analyze_kb_phase(
+    k_lr: np.ndarray,
+    b_lr: np.ndarray,
+    bpm: float,
+    sr: int = DEFAULT_SR,
+    f0_hz: float | None = None,
+    track_per_beat_f0: bool = True,
+    handoff_frac: float = 0.25,
+    win_periods: float = 3.0,
+) -> PhaseDiagnostic:
+    """Measure full Kick+Bass handoff phase, 80 ms cancellation, sub stereo, and DAW fix offsets.
+
+    Supports both static single-note rolling basslines and multi-note basslines: when `track_per_beat_f0`
+    is True, beats whose bass fundamental shifts more than 0.4 semitones away from `f0_hz` are analyzed
+    at their actual shifted pitch and summarized per note.
+    """
+    k_st = ensure_stereo(k_lr)
+    b_st = ensure_stereo(b_lr)
+    n = min(len(k_st), len(b_st))
+    k_st, b_st = k_st[:n], b_st[:n]
+    km = to_mono(k_st)
+    bm = to_mono(b_st)
+    kb_st = k_st + b_st
+    sub_st = stereo_sub(kb_st, sr=sr)
+
+    primary_f0 = float(f0_hz) if f0_hz is not None else (estimate_f0_hz(bm, sr=sr) or estimate_f0_hz(km, sr=sr) or 49.0)
+    spb = 60.0 * sr / float(bpm)
+    q = int(round(spb * float(handoff_frac)))
+
+    # Anchor kick onset strictly on solo kick stem (immune to louder basslines or limiter latency)
+    k0 = detect_kick_beat_offset(k_st, bpm=bpm, sr=sr)
+    n_beats = int((n - k0) / spb)
+    ho_n = int(round(0.080 * sr))
+
+    phases: list[float] = []
+    cancels: list[float] = []
+    per_note_angles: dict[str, list[float]] = {}
+    per_note_cancels: dict[str, list[float]] = {}
+
+    for bi in range(n_beats):
+        beat_start = int(round(k0 + bi * spb))
+        boundary = beat_start + q
+        b_end = min(n, boundary + ho_n)
+        if b_end - boundary < int(0.030 * sr):
+            continue
+        k_raw = km[boundary:b_end]
+        b_raw = bm[boundary:b_end]
+        ek = float(np.sum(k_raw * k_raw))
+        eb = float(np.sum(b_raw * b_raw))
+        if ek < 1e-12 or eb < 1e-12:
+            continue
+        e_sum = float(np.sum((k_raw + b_raw) ** 2))
+        c_db = 10.0 * math.log10(max(e_sum, _PWR_FLOOR) / (ek + eb))
+        cancels.append(c_db)
+
+        beat_f0 = primary_f0
+        if track_per_beat_f0:
+            # Inspect the bass-only second half of this beat to detect pitch shifts cleanly
+            b_mid = beat_start + int(round(0.45 * spb))
+            b_next = min(n, beat_start + int(round(spb)))
+            est = estimate_f0_hz(bm[b_mid:b_next], sr=sr)
+            if est is not None:
+                semis = abs(12.0 * math.log2(est / primary_f0))
+                if semis > 0.40:
+                    beat_f0 = est
+
+        deg = handoff_phase_deg(km, bm, sr, boundary, beat_f0, win_periods=win_periods)
+        if deg is not None:
+            phases.append(float(deg))
+            note_key = hz_to_note(beat_f0)
+            per_note_angles.setdefault(note_key, []).append(float(deg))
+            per_note_cancels.setdefault(note_key, []).append(c_db)
+
+    kb_cancel_full = kb_cancellation_db(km, bm, sr=sr)
+    if kb_cancel_full is None:
+        kb_cancel_full = 0.0
+
+    if phases:
+        rads = np.radians(np.asarray(phases, dtype=np.float64))
+        circ_signed = math.degrees(math.atan2(float(np.sum(np.sin(rads))), float(np.sum(np.cos(rads)))))
+        ph_max = float(np.max(np.abs(phases)))
+    else:
+        circ_signed = 0.0
+        ph_max = 0.0
+
+    ho_cancel = float(np.median(cancels)) if cancels else 0.0
+    per_note_summary: dict[str, dict[str, float | int]] = {}
+    for nk, angs in sorted(per_note_angles.items()):
+        rr = np.radians(np.asarray(angs, dtype=np.float64))
+        cm = math.degrees(math.atan2(float(np.sum(np.sin(rr))), float(np.sum(np.cos(rr)))))
+        per_note_summary[nk] = {
+            "beats": len(angs),
+            "phase_deg": round(abs(cm), 2),
+            "phase_signed_deg": round(cm, 2),
+            "cancel_80ms_db": round(float(np.median(per_note_cancels[nk])), 2),
+        }
+
+    # Positive signed_deg means bass leads kick -> delay bass by positive ms or shift bass phase by -signed_deg
+    fix_shift_deg = round(-circ_signed, 2)
+    fix_nudge_ms = round((circ_signed / 360.0) * (1000.0 / primary_f0), 3)
+
+    abs_ph = abs(circ_signed)
+    sm_db = sub_st["side_to_mid_db"]
+    if not phases:
+        status = "NO_OVERLAP"
+    elif abs_ph <= 15.0 and ho_cancel > 0.0 and (sm_db is None or sm_db <= -40.0):
+        status = "PASS"
+    elif abs_ph <= 35.0 and ho_cancel >= -0.5 and (sm_db is None or sm_db <= -30.0):
+        status = "WARN"
+    else:
+        status = "FAIL"
+
+    return PhaseDiagnostic(
+        bpm=round(float(bpm), 3),
+        primary_f0_hz=round(primary_f0, 2),
+        primary_note=hz_to_note(primary_f0),
+        beats_analyzed=len(phases),
+        handoff_phase_deg=round(abs_ph, 3),
+        handoff_phase_signed_deg=round(circ_signed, 3),
+        handoff_phase_max_deg=round(ph_max, 3),
+        handoff_cancel_80ms_db=round(ho_cancel, 3),
+        kb_cancel_full_db=round(float(kb_cancel_full), 3),
+        fix_shift_deg=fix_shift_deg,
+        fix_nudge_ms=fix_nudge_ms,
+        sub_stereo=sub_st,
+        per_note_phase_deg=per_note_summary,
+        status=status,
+    )

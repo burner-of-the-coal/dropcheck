@@ -1,0 +1,361 @@
+"""Typer CLI for dropcheck: kb, audit, diff, ab, release, grid."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from dropcheck import __version__
+from dropcheck.core.beatgrid import tempo_grid_ms
+from dropcheck.core.blind_ab import create_blind_session, reveal_blind_session
+from dropcheck.core.diff import diff_audits
+from dropcheck.core.master_qc import check_release_readiness
+from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit
+
+app = typer.Typer(
+    name="dropcheck",
+    help="Truth-tested acoustic forensics, blind A/B studio, and release QC for electronic music producers.",
+    no_args_is_help=True,
+)
+ab_app = typer.Typer(help="Create and reveal pure-linear loudness-matched blind A/B listening sessions.")
+app.add_typer(ab_app, name="ab")
+
+console = Console()
+
+
+def _emit_json(data: dict, json_out: Path | None) -> None:
+    if json_out is None:
+        return
+    txt = json.dumps(data, indent=2) + "\n"
+    if str(json_out) == "-":
+        sys.stdout.write(txt)
+    else:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(txt)
+        console.print(f"[dim]Wrote JSON report to {json_out}[/dim]")
+
+
+def _render_prescriptions(prescriptions: list[dict]) -> None:
+    if not prescriptions:
+        console.print(Panel("[bold green]No physical mix defects flagged by automated gates.[/bold green]\n[dim]Reminder: measurements catch defects, not musicality — always run a blind ear check.[/dim]", title="Action Plan"))
+        return
+    tbl = Table(title="Ranked DAW Action Plan (Verified Physical Findings)", show_lines=True, expand=True)
+    tbl.add_column("Sev", no_wrap=True)
+    tbl.add_column("Target", ratio=2)
+    tbl.add_column("Measured Fact", ratio=3)
+    tbl.add_column("Recommended Fix", ratio=4)
+    color_map = {"CRITICAL": "bold red", "WARN": "bold yellow", "INFO": "cyan"}
+    for p in prescriptions:
+        sev = p["severity"]
+        c = color_map.get(sev, "white")
+        tbl.add_row(f"[{c}]{sev}[/{c}]", p["target"], p["measurement"], p["action"])
+    console.print(tbl)
+
+
+def _render_phase(ph: dict) -> None:
+    st = ph["status"]
+    color = {"PASS": "green", "WARN": "yellow", "FAIL": "red"}.get(st, "white")
+    sub = ph.get("sub_stereo") or {}
+    lines = [
+        f"Status: [bold {color}]{st}[/bold {color}]   |   Beats analyzed: {ph['beats_analyzed']}   |   Primary pitch: {ph['primary_note']} ({ph['primary_f0_hz']:.2f} Hz)",
+        f"Handoff Phase: [bold]{ph['handoff_phase_signed_deg']:+.2f}°[/bold] (abs {ph['handoff_phase_deg']:.2f}°, max {ph['handoff_phase_max_deg']:.2f}°)   |   80 ms Sum Gain: [bold]{ph['handoff_cancel_80ms_db']:+.2f} dB[/bold]",
+        f"DAW Fix Offset: shift bass phase [bold]{ph['fix_shift_deg']:+.1f}°[/bold]  OR  nudge bass timing [bold]{ph['fix_nudge_ms']:+.2f} ms[/bold]",
+        f"Sub Stereo (20-150 Hz): S/M = {sub.get('side_to_mid_db')} dB   |   corr = {sub.get('corr')}   |   mono loss = {sub.get('mono_loss_db')} dB",
+    ]
+    if len(ph.get("per_note_phase_deg") or {}) > 1:
+        notes_str = "  ".join(
+            f"{nk}: {v['phase_signed_deg']:+.1f}° ({v['beats']}b)"
+            for nk, v in ph["per_note_phase_deg"].items()
+        )
+        lines.append(f"Multi-note breakdown: {notes_str}")
+    console.print(Panel("\n".join(lines), title="Kick + Bass Phase Microscope"))
+
+
+@app.command()
+def version() -> None:
+    """Show dropcheck version."""
+    console.print(f"dropcheck {__version__}")
+
+
+@app.command()
+def grid(bpm: float = typer.Argument(..., help="Track tempo in BPM (e.g. 142.0)")) -> None:
+    """Print exact tempo-locked delay taps, pre-delays, and reverb RT60 targets."""
+    g = tempo_grid_ms(bpm)
+    tbl = Table(title=f"Tempo-Locked Time Grid @ {g['bpm']} BPM")
+    tbl.add_column("Division / Role")
+    tbl.add_column("Time", justify="right")
+    rows = [
+        ("1/64 (drop-pocket pre-delay)", f"{g['div_1_64_ms']:.3f} ms"),
+        ("1/32 (break/pad pre-delay)", f"{g['div_1_32_ms']:.3f} ms"),
+        ("1/16 (bass/arp step)", f"{g['div_1_16_ms']:.3f} ms"),
+        ("1/8 (fast ping-pong / dual R)", f"{g['div_1_8_ms']:.3f} ms"),
+        ("3/16 (dotted-8th psy delay)", f"{g['div_3_16_ms']:.3f} ms"),
+        ("1/4 (1 beat)", f"{g['beat_ms']:.3f} ms"),
+        ("1 bar", f"{g['bar_ms']:.3f} ms"),
+        ("0.5-bar RT60 (tight drop room)", f"{g['rt60_half_bar_s']:.4f} s"),
+        ("1-bar RT60 (lead/vocal throw)", f"{g['rt60_1bar_s']:.4f} s"),
+        ("2-bar RT60 (break/transition wash)", f"{g['rt60_2bar_s']:.4f} s"),
+        ("4-bar RT60 (outro hall)", f"{g['rt60_4bar_s']:.4f} s"),
+    ]
+    for k, v in rows:
+        tbl.add_row(k, v)
+    console.print(tbl)
+
+
+@app.command()
+def kb(
+    kick: Path = typer.Argument(..., help="Solo kick WAV/FLAC"),
+    bass: Path = typer.Argument(..., help="Solo bass WAV/FLAC"),
+    bpm: float = typer.Option(..., "--bpm", help="Track BPM"),
+    key: Optional[str] = typer.Option(None, "--key", help="Root bass note or Hz (e.g. G1, F#1, 49.0); auto-detected if omitted"),
+    drop_bar: Optional[int] = typer.Option(None, "--drop-bar", help="1-based bar to start analysis window"),
+    drop_bars: int = typer.Option(8, "--drop-bars", help="Number of bars in drop window"),
+    refs: Optional[Path] = typer.Option(None, "--refs", help="Optional folder of commercial reference tracks"),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write JSON output to path (or '-' for stdout)"),
+) -> None:
+    """Analyze Kick + Bass phase handoff, sub-stereo integrity, and punch against references."""
+    report = run_kb_check(kick, bass, bpm=bpm, key=key, drop_bar=drop_bar, drop_bars=drop_bars, refs_dir=refs)
+    if str(json_out) == "-":
+        _emit_json(report, json_out)
+        return
+    _render_phase(report["phase"])
+    telem = report["drop_telemetry"]
+    console.print(
+        f"[bold]Drop Punch:[/bold] K0/B23 = {telem['k0_over_b23_db']:+.2f} dB  |  "
+        f"K_full = {telem['k_full_mid_db']:.2f} dB  |  K_low = {telem['k_low_mid_db']:.2f} dB  |  "
+        f"Low share = {telem['low_pct_st']:.1f}%"
+    )
+    _render_prescriptions(report["prescriptions"])
+    _emit_json(report, json_out)
+
+
+@app.command()
+def audit(
+    stems: Optional[Path] = typer.Option(None, "--stems", help="Folder containing exported track stems"),
+    master: Optional[Path] = typer.Option(None, "--master", help="Mastered stereo WAV/FLAC"),
+    premaster: Optional[Path] = typer.Option(None, "--premaster", help="Optional pre-limiter bounce WAV/FLAC"),
+    bpm: float = typer.Option(..., "--bpm", help="Track BPM"),
+    key: Optional[str] = typer.Option(None, "--key", help="Root bass note or Hz (auto-detected if omitted)"),
+    kick_name: Optional[str] = typer.Option(None, "--kick-name", help="Explicit kick stem filename (without extension)"),
+    bass_name: Optional[str] = typer.Option(None, "--bass-name", help="Explicit bass stem filename (without extension)"),
+    drop_bar: Optional[int] = typer.Option(None, "--drop-bar", help="1-based bar to start drop audit window"),
+    drop_bars: int = typer.Option(8, "--drop-bars", help="Bars in drop audit window"),
+    refs: Optional[Path] = typer.Option(None, "--refs", help="Optional folder of commercial reference tracks"),
+    profile: str = typer.Option("club", "--profile", help="Target profile: 'club' (-0.5 dBTP) or 'distrokid' (-1.0 dBTP)"),
+    limiter_gain: Optional[float] = typer.Option(None, "--limiter-gain", help="Exact limiter input gain (dB) if known; auto-estimated if omitted"),
+    limiter_ceiling: float = typer.Option(0.0, "--limiter-ceiling", help="Limiter output ceiling (dB), e.g. -0.5"),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write full JSON report to path (or '-' for stdout)"),
+) -> None:
+    """Run full mix forensics: phase handoff, per-stem sub-leak, peak blame, limiter GR, refs & seams."""
+    report = run_mix_audit(
+        bpm=bpm, stems_dir=stems, master_path=master, premaster_path=premaster,
+        kick_name=kick_name, bass_name=bass_name, key=key, drop_bar=drop_bar, drop_bars=drop_bars,
+        refs_dir=refs, profile=profile, limiter_gain_db=limiter_gain, limiter_ceiling_db=limiter_ceiling,
+    )
+    if str(json_out) == "-":
+        _emit_json(report, json_out)
+        return
+
+    if report.get("master_ebur128"):
+        e = report["master_ebur128"]
+        console.print(Panel(
+            f"Integrated: [bold]{e['lufs']:.2f} LUFS[/bold]  |  True Peak: [bold]{e['true_peak_db']:+.2f} dBTP[/bold]  |  "
+            f"LRA: {e['lra']:.1f} LU  |  PLR: {e['plr_db']:.2f} dB  |  Profile: {profile}",
+            title="Master Loudness (EBU R128)",
+        ))
+
+    if report.get("phase"):
+        _render_phase(report["phase"])
+
+    if report.get("limiter_gr"):
+        g = report["limiter_gr"]
+        est = " (auto-est)" if g["gain_estimated"] else ""
+        console.print(
+            f"[bold]Limiter GR:[/bold] Peak GR = {g['peak_gr_db']:.2f} dB (4x TP: {g['true_peak_gr_db']:.2f} dB)  |  "
+            f"RMS GR = {g['rms_gr_db']:.2f} dB  |  1ms 99p = {g['gr_1ms_99p_db']:.2f} dB  |  "
+            f"Gain = {g['effective_gain_db']:+.2f} dB{est}  |  Lag = {g['lag_samples']} smp"
+        )
+
+    if report.get("stems"):
+        st = report["stems"]
+        tbl = Table(title=f"Stem Forensics (All-Music Sub Leak = {st.get('all_music_sub_leak_db')} dB re K+B)")
+        tbl.add_column("Stem")
+        tbl.add_column("Role", width=8)
+        tbl.add_column("Peak", justify="right")
+        tbl.add_column("Clips", justify="right")
+        tbl.add_column("Sub Leak", justify="right")
+        tbl.add_column("150-400", justify="right")
+        tbl.add_column("LM S/M", justify="right")
+        for row in st["stems"]:
+            leak_s = "-" if row["sub_leak_db"] is None else f"{row['sub_leak_db']:+.1f} dB"
+            sm_s = "-" if row["lowmid_sm_db"] is None else f"{row['lowmid_sm_db']:+.1f} dB"
+            tbl.add_row(
+                row["name"], row["role"], f"{row['peak_dbfs']:+.1f}",
+                str(row["clipped_samples"]), leak_s, f"{row['lowmid_re_kb_db']:+.1f} dB", sm_s,
+            )
+        console.print(tbl)
+
+        if st.get("peak_blame"):
+            pb0 = st["peak_blame"][0]
+            shares = ", ".join(f"{k}: {v:.0f}%" for k, v in list(pb0["shares_pct"].items())[:4])
+            loc = f"bar {pb0['bar']}" if "bar" in pb0 else f"{pb0['time_s']}s"
+            console.print(f"[bold]Worst Summed Peak ({loc}, {pb0['peak_dbfs']:+.2f} dBFS):[/bold] {shares}")
+
+    if report.get("ref_comparison") and report["ref_comparison"].get("n_refs", 0) > 0:
+        rc = report["ref_comparison"]
+        tbl = Table(title=f"Reference Diff vs {rc['n_refs']} Refs (16-Band RMS Err = {rc['spec_rms_err_db']:.2f} dB)")
+        tbl.add_column("Band (Hz)")
+        tbl.add_column("Delta vs Ref Med (dB)", justify="right")
+        for b, d in rc["spec_16band_diff_db"].items():
+            color = "red" if abs(d) >= 3.0 else ("yellow" if abs(d) >= 2.0 else "green")
+            tbl.add_row(b, f"[{color}]{d:+.2f}[/{color}]")
+        console.print(tbl)
+
+    _render_prescriptions(report["prescriptions"])
+    _emit_json(report, json_out)
+
+
+@app.command()
+def diff(
+    old_json: Path = typer.Argument(..., help="Baseline audit JSON (e.g. bounce v13)"),
+    new_json: Path = typer.Argument(..., help="Updated audit JSON (e.g. bounce v14)"),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write diff JSON to path (or '-' for stdout)"),
+) -> None:
+    """Compare two bounce audit JSONs to catch mix regressions and verify gains."""
+    d_old = json.loads(old_json.read_text())
+    d_new = json.loads(new_json.read_text())
+    res = diff_audits(d_old, d_new)
+    if str(json_out) == "-":
+        _emit_json(res, json_out)
+        return
+    tbl = Table(title=f"Bounce Regression Diff (Improved: {res['n_improved']}, Regressed: {res['n_regressed']})")
+    tbl.add_column("Metric")
+    tbl.add_column("Old", justify="right")
+    tbl.add_column("New", justify="right")
+    tbl.add_column("Delta", justify="right")
+    tbl.add_column("Status")
+    c_map = {"IMPROVED": "bold green", "REGRESSED": "bold red", "CHANGED": "cyan", "UNCHANGED": "dim"}
+    for row in res["changes"]:
+        c = c_map.get(row["status"], "white")
+        tbl.add_row(
+            row["metric"],
+            f"{row['old']} {row['unit']}",
+            f"{row['new']} {row['unit']}",
+            f"{row['delta']:+.3f}",
+            f"[{c}]{row['status']}[/{c}]",
+        )
+    console.print(tbl)
+    _emit_json(res, json_out)
+
+
+@app.command()
+def release(
+    master: Path = typer.Argument(..., help="Final master WAV/FLAC to verify before release"),
+    target: str = typer.Option("distrokid", "--target", help="Release profile: 'distrokid' (-1.0 dBTP + AAC/Opus check) or 'club' (-0.5 dBTP)"),
+    no_codecs: bool = typer.Option(False, "--no-codecs", help="Skip AAC/Opus lossy transcode round-trip checks"),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write JSON report to path (or '-' for stdout)"),
+) -> None:
+    """Verify final master for DistroKid/streaming (-1.0 dBTP + AAC/Opus clip check) or Club (-0.5 dBTP)."""
+    res = check_release_readiness(master, target=target, check_codecs=not no_codecs)
+    if str(json_out) == "-":
+        _emit_json(res, json_out)
+        return
+    e = res["ebur128"]
+    c = res["codec_roundtrip_tp_dbtp"]
+    sn = res["streaming_normalization"]
+    badge = "[bold green]PASS[/bold green]" if res["passed"] else "[bold red]FAIL[/bold red]"
+    console.print(Panel(
+        f"Overall ({target.upper()}): {badge}\n"
+        f"EBU R128: I = {e['lufs']:.2f} LUFS  |  TP = {e['true_peak_db']:+.2f} dBTP (limit <= {res['tp_ceiling_dbtp']:.1f})  |  LRA = {e['lra']:.1f} LU\n"
+        f"Lossy Codec Round-Trip TP: AAC 256k = {c['aac_256k']} dBTP  |  Opus 160k = {c['opus_160k']} dBTP\n"
+        f"Streaming Norm Estimate: Spotify {sn['spotify_gain_db']:+.1f} dB  |  Apple {sn['apple_music_gain_db']:+.1f} dB  |  YouTube {sn['youtube_gain_db']:+.1f} dB\n"
+        f"Clipped Samples: {res['clipped_samples']}  |  Outro Last-2s RMS: {res['outro_last2s_rms_dbfs']:+.1f} dBFS  |  Sub S/M: {res['sub_stereo_20_150'].get('side_to_mid_db')} dB",
+        title=f"Release QC — {master.name}",
+    ))
+    tbl = Table(title="Release Gates")
+    tbl.add_column("Gate")
+    tbl.add_column("Result")
+    for k, ok in res["checks"].items():
+        tbl.add_row(k, "[green]PASS[/green]" if ok else "[red]FAIL[/red]")
+    console.print(tbl)
+    _emit_json(res, json_out)
+
+
+@ab_app.command("create")
+def ab_create(
+    inputs: list[Path] = typer.Argument(..., help="Audio files or folders to shuffle into a blind A/B pack"),
+    out: Path = typer.Option(..., "--out", help="Output folder for anonymous A/B/C WAVs + scan file"),
+    bpm: float = typer.Option(142.0, "--bpm", help="Default BPM for beat-aligned active-drop slicing"),
+    mode: str = typer.Option("linear115", "--mode", help="'linear115' (pure linear -11.5 LUFS) or 'drop7' (-7.0 LUFS TP-guarded)"),
+    clip_bars: int = typer.Option(8, "--clip-bars", help="Bars per excerpt"),
+    seed: Optional[int] = typer.Option(None, "--seed", help="Optional RNG seed for reproducible shuffling"),
+) -> None:
+    """Generate a shuffled, pure-linear loudness-matched blind A/B listening pack."""
+    tracks: list[tuple[str, Path, float]] = []
+    for p in inputs:
+        if p.is_dir():
+            for fp in sorted(x for x in p.iterdir() if x.is_file() and x.suffix.lower() in AUDIO_EXTS):
+                tracks.append((fp.stem, fp, bpm))
+        elif p.is_file():
+            tracks.append((p.stem, p, bpm))
+    res = create_blind_session(tracks, out_dir=out, mode=mode, clip_bars=clip_bars, seed=seed)
+    console.print(Panel(
+        f"Created [bold]{res['n_clips']}[/bold] blind clips in [bold]{res['out_dir']}[/bold] ({res['mode']} @ {res['target_lufs']} LUFS)\n"
+        f"1. Listen blind to: [cyan]{res['scan_wav']}[/cyan] (timestamps: {res['timestamps_txt']})\n"
+        f"2. Fill pass/veto in: [cyan]{res['verdicts_template']}[/cyan]\n"
+        f"3. Reveal & mine Acoustic DNA: [bold]dropcheck ab reveal {res['out_dir']} --verdicts {res['verdicts_template']}[/bold]",
+        title="Blind A/B Pack Ready (Zero Spoilers Printed)",
+    ))
+
+
+@ab_app.command("reveal")
+def ab_reveal(
+    session_dir: Path = typer.Argument(..., help="Folder created by `dropcheck ab create`"),
+    verdicts: Optional[Path] = typer.Option(None, "--verdicts", help="Filled verdicts TSV file"),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write reveal JSON to path (or '-' for stdout)"),
+) -> None:
+    """Reveal blind spoiler key and compare Acoustic DNA of liked vs vetoed tracks."""
+    res = reveal_blind_session(session_dir, verdicts_path=verdicts)
+    if str(json_out) == "-":
+        _emit_json(res, json_out)
+        return
+    tbl = Table(title="Blind A/B Reveal")
+    tbl.add_column("Slot", width=6)
+    tbl.add_column("Verdict", width=8)
+    tbl.add_column("Track")
+    tbl.add_column("In LUFS", justify="right")
+    tbl.add_column("Gain", justify="right")
+    tbl.add_column("K0/B23", justify="right")
+    tbl.add_column("Notes")
+    for r in res["revealed"]:
+        v = r["verdict"] or "-"
+        vc = "green" if v == "pass" else ("red" if v == "veto" else "dim")
+        tbl.add_row(
+            r["slot"], f"[{vc}]{v}[/{vc}]", r["source_label"],
+            f"{r['lufs_in']:.1f}", f"{r['gain_db']:+.1f} dB",
+            f"{r['k0_over_b23_db']:+.2f}" if r["k0_over_b23_db"] is not None else "-",
+            r["notes"],
+        )
+    console.print(tbl)
+    dna = res.get("acoustic_dna_diff") or {}
+    if dna.get("scalar_deltas"):
+        dtbl = Table(title=f"Acoustic DNA: Blind Winners ({dna['n_liked']}) vs Vetoed ({dna['n_vetoed']})")
+        dtbl.add_column("Metric")
+        dtbl.add_column("Liked Med", justify="right")
+        dtbl.add_column("Vetoed Med", justify="right")
+        dtbl.add_column("Liked - Vetoed", justify="right")
+        for k, v in dna["scalar_deltas"].items():
+            dtbl.add_row(k, f"{v['liked_median']:.2f}", f"{v['vetoed_median']:.2f}", f"{v['liked_minus_vetoed']:+.2f}")
+        console.print(dtbl)
+    _emit_json(res, json_out)
+
+
+if __name__ == "__main__":
+    app()
