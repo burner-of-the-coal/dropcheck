@@ -2,6 +2,15 @@
 
 All notable changes to `dropcheck` are documented in this file.
 
+## [0.5.1] - 2026-12-21
+
+### Fixed
+- **Instant `Ctrl+C` shutdown in `dropcheck ui`**: Hooked `uvicorn.Server.handle_exit` (`timeout_graceful_shutdown=1`) and added an immediate shutdown signal waking all open `GET /api/events` SSE streams (plus `request.is_disconnected()` checks, active job cancellation, and clean thread-pool shutdown via FastAPI lifespan) so a single `Ctrl+C` exits cleanly in <0.3s even with Studio browser tabs open.
+- **Cross-browser Studio tooltips (fixes Vivaldi)**: Replaced native HTML `title="..."` tooltips with an instant, viewport-clamped custom popover (`#dc-tooltip`) supporting hover, click-to-pin on `?` buttons, and keyboard focus across Vivaldi, Chrome, Firefox, and Safari.
+
+### Added
+- Automated PyPI Trusted Publishing (OIDC) GitHub Actions workflow (`.github/workflows/publish.yml`) triggered on GitHub Releases.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added

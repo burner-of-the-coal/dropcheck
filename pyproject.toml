@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dropcheck"
-version = "0.5.0"
+version = "0.5.1"
 description = "Truth-tested acoustic forensics, blind A/B listening studio, and release QC for electronic music producers."
 readme = "README.md"
 license = { text = "MIT" }
