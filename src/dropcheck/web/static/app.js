@@ -582,8 +582,120 @@
   }
 
   function tip(text) {
-    return `<span class="tip" title="${esc(text)}">?</span>`;
+    return `<button type="button" class="tip" data-tip="${esc(text)}" aria-label="${esc(text)}">?</button>`;
   }
+
+  // ---------------- Instant Cross-Browser Custom Tooltip (Vivaldi/Chromium-safe, hover + click + keyboard) ----------------
+  (() => {
+    const pop = document.createElement("div");
+    pop.id = "dc-tooltip";
+    pop.className = "dc-tooltip hidden";
+    pop.setAttribute("role", "tooltip");
+    document.body.appendChild(pop);
+
+    let activeEl = null;
+    let pinnedEl = null;
+
+    function getTipText(el) {
+      if (!el || el.nodeType !== 1) return "";
+      if (el.hasAttribute("title")) {
+        const raw = (el.getAttribute("title") || "").trim();
+        if (raw && !el.hasAttribute("data-tip")) {
+          el.setAttribute("data-tip", raw);
+        }
+        el.removeAttribute("title");
+      }
+      return (el.getAttribute("data-tip") || "").trim();
+    }
+
+    function positionPop(el) {
+      const rect = el.getBoundingClientRect();
+      pop.style.left = "0px";
+      pop.style.top = "0px";
+      pop.classList.remove("hidden");
+      const pw = pop.offsetWidth;
+      const ph = pop.offsetHeight;
+      const pad = 10;
+      const gap = 8;
+
+      let left = rect.left + rect.width / 2 - pw / 2;
+      left = Math.max(pad, Math.min(window.innerWidth - pw - pad, left));
+
+      let top = rect.top - ph - gap;
+      if (top < pad) {
+        top = Math.min(window.innerHeight - ph - pad, rect.bottom + gap);
+      }
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    }
+
+    function showTip(el) {
+      const txt = getTipText(el);
+      if (!txt) return;
+      activeEl = el;
+      pop.textContent = txt;
+      positionPop(el);
+    }
+
+    function hideTip(force = false) {
+      if (!force && pinnedEl) return;
+      activeEl = null;
+      if (force) pinnedEl = null;
+      pop.classList.add("hidden");
+    }
+
+    document.addEventListener("pointerover", (e) => {
+      const target = e.target && e.target.closest ? e.target.closest("[data-tip], [title]") : null;
+      if (!target) return;
+      if (pinnedEl && pinnedEl !== target) pinnedEl = null;
+      showTip(target);
+    });
+
+    document.addEventListener("pointerout", (e) => {
+      if (!activeEl) return;
+      const rel = e.relatedTarget;
+      if (rel && activeEl.contains(rel)) return;
+      const next = rel && rel.closest ? rel.closest("[data-tip], [title]") : null;
+      if (next === activeEl) return;
+      if (pinnedEl === activeEl) return;
+      hideTip(false);
+    });
+
+    document.addEventListener("focusin", (e) => {
+      const target = e.target && e.target.closest ? e.target.closest("[data-tip], [title]") : null;
+      if (target) showTip(target);
+    });
+
+    document.addEventListener("focusout", () => {
+      if (!pinnedEl) hideTip(false);
+    });
+
+    document.addEventListener("click", (e) => {
+      const tipBtn = e.target && e.target.closest ? e.target.closest(".tip") : null;
+      if (tipBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (pinnedEl === tipBtn) {
+          hideTip(true);
+        } else {
+          pinnedEl = tipBtn;
+          showTip(tipBtn);
+        }
+        return;
+      }
+      if (pinnedEl) hideTip(true);
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && (activeEl || pinnedEl)) hideTip(true);
+    });
+    window.addEventListener("scroll", () => {
+      if (activeEl) positionPop(activeEl);
+    }, true);
+    window.addEventListener("resize", () => {
+      if (activeEl) positionPop(activeEl);
+    });
+  })();
 
   function renderPrescriptions(el, rxs, mentorCtx = null) {
     const mentorBtnHtml = mentorCtx

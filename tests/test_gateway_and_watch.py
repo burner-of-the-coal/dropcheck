@@ -454,6 +454,8 @@ def test_studio_ui_assets_expose_v05_controls():
     assert "basenameOnly" in js
     assert "/api/events" in js
     assert "/api/ab/from-snapshots" in js
+    assert "dc-tooltip" in js
+    assert "data-tip" in js
 
     # Runtime Node verification: AI Mentor prompt must strip full home directories to basenames
     if shutil.which("node"):
