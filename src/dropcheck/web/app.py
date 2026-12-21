@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -266,14 +267,6 @@ def create_app(
     allowed_hosts: set[str] | None = None,
 ) -> FastAPI:
     """Create a self-contained localhost FastAPI app with Host/Origin protection, live progress & true cancel."""
-    app = FastAPI(
-        title="dropcheck Studio",
-        version=__version__,
-        description="Local acoustic forensics, Live K+B Phase Preview, Blind A/B Room, and Streaming/Club QC.",
-    )
-    allowed_host_set = {h.lower() for h in (allowed_hosts or set(_DEFAULT_LOCAL_HOSTS))}
-    app.add_middleware(_LocalhostOriginGuardMiddleware, allowed_hosts=allowed_host_set)
-
     work_root = Path(workspace_dir) if workspace_dir else Path(tempfile.mkdtemp(prefix="dropcheck_ui_"))
     work_root.mkdir(parents=True, exist_ok=True)
     _cleanup_orphaned_temp_dirs(work_root)
@@ -287,20 +280,60 @@ def create_app(
     kb_previews: dict[str, Path] = {}
     kb_preview_order: list[str] = []
 
+    shutting_down = threading.Event()
     sse_lock = threading.Lock()
     sse_seq = 0
     sse_subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
 
-    def _notify_workspace_change() -> None:
-        nonlocal sse_seq
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="dropcheck_dsp")
+    jobs: dict[str, dict] = {}
+    job_order: list[str] = []
+
+    def _wake_sse_subscribers() -> None:
         with sse_lock:
-            sse_seq += 1
             subs = list(sse_subscribers)
         for loop, ev in subs:
             try:
                 loop.call_soon_threadsafe(ev.set)
             except RuntimeError:
                 pass
+
+    def _notify_workspace_change() -> None:
+        nonlocal sse_seq
+        with sse_lock:
+            sse_seq += 1
+        _wake_sse_subscribers()
+
+    def _notify_shutdown() -> None:
+        shutting_down.set()
+        _wake_sse_subscribers()
+        with state_lock:
+            active_tokens = [
+                j["_cancel"] for j in jobs.values()
+                if j.get("status") == "running" and isinstance(j.get("_cancel"), CancelToken)
+            ]
+        for tok in active_tokens:
+            try:
+                tok.cancel()
+            except Exception:
+                pass
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            _notify_shutdown()
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    app = FastAPI(
+        title="dropcheck Studio",
+        version=__version__,
+        description="Local acoustic forensics, Live K+B Phase Preview, Blind A/B Room, and Streaming/Club QC.",
+        lifespan=_lifespan,
+    )
+    allowed_host_set = {h.lower() for h in (allowed_hosts or set(_DEFAULT_LOCAL_HOSTS))}
+    app.add_middleware(_LocalhostOriginGuardMiddleware, allowed_hosts=allowed_host_set)
 
     def _workspace_event_payload(event_name: str, rev: tuple[int, int]) -> dict:
         snaps = workspace.list_snapshots()
@@ -315,10 +348,6 @@ def create_app(
             "latest_snapshot": summaries[-1] if summaries else None,
             "latest_diff": latest_entry.get("diff_vs_prev") if latest_entry else None,
         })
-
-    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="dropcheck_dsp")
-    jobs: dict[str, dict] = {}
-    job_order: list[str] = []
 
     def _start_job(
         fn: Callable[[Callable[[int, str], None], Callable[[dict], None]], dict],
@@ -422,6 +451,7 @@ def create_app(
     app.state._start_job = _start_job
     app.state._jobs = jobs
     app.state._workspace = workspace
+    app.state._notify_shutdown = _notify_shutdown
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -438,13 +468,15 @@ def create_app(
         return {"status": "ok", "version": __version__, "snapshots_count": workspace.count()}
 
     @app.get("/api/events")
-    async def api_events(once: bool = False) -> StreamingResponse:
+    async def api_events(request: Request, once: bool = False) -> StreamingResponse:
         """Lightweight SSE stream notifying Studio tabs of new CLI/watch/ingest bounces live."""
         async def _stream():
+            if shutting_down.is_set():
+                return
             rev = await asyncio.to_thread(workspace.revision)
             initial = await asyncio.to_thread(_workspace_event_payload, "ready", rev)
             yield f"event: ready\ndata: {json.dumps(initial)}\n\n"
-            if once:
+            if once or shutting_down.is_set():
                 return
 
             loop = asyncio.get_running_loop()
@@ -456,12 +488,17 @@ def create_app(
             last_rev = rev
             last_keepalive = time.monotonic()
             try:
-                while True:
+                while not shutting_down.is_set():
+                    if await request.is_disconnected():
+                        return
                     try:
                         await asyncio.wait_for(wake_ev.wait(), timeout=0.5)
                     except asyncio.TimeoutError:
                         pass
                     wake_ev.clear()
+
+                    if shutting_down.is_set() or await request.is_disconnected():
+                        return
 
                     cur_rev = await asyncio.to_thread(workspace.revision)
                     with sse_lock:

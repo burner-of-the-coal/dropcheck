@@ -490,3 +490,32 @@ console.log("AI_MENTOR_OK");
         )
         proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
         assert "AI_MENTOR_OK" in proc.stdout
+
+
+def test_studio_shutdown_terminates_open_sse_stream_immediately(tmp_path: Path):
+    """Regression test: shutdown notification must terminate open persistent /api/events SSE streams immediately."""
+    app = create_app(workspace_dir=tmp_path / "sse_shutdown_ws")
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+
+    got_ready = threading.Event()
+
+    def _trigger_shutdown() -> None:
+        assert got_ready.wait(timeout=5.0)
+        app.state._notify_shutdown()
+
+    t = threading.Thread(target=_trigger_shutdown, daemon=True)
+    t.start()
+
+    t0 = time.monotonic()
+    lines: list[str] = []
+    with client.stream("GET", "/api/events") as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            lines.append(line)
+            if line.startswith("event: ready"):
+                got_ready.set()
+    t.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+
+    assert any(ln.startswith("event: ready") for ln in lines)
+    assert elapsed < 1.5, f"Persistent SSE stream took too long to close on shutdown ({elapsed:.2f}s)"

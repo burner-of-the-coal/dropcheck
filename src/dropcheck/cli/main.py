@@ -545,7 +545,24 @@ def ui(
 
         threading.Thread(target=_open, daemon=True).start()
 
-    uvicorn.run(create_app(workspace_dir=ws_dir, allowed_hosts=allowed), host=norm_host, port=port, log_level="warning")
+    studio_app = create_app(workspace_dir=ws_dir, allowed_hosts=allowed)
+
+    class _GracefulStudioServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: object) -> None:
+            notify_fn = getattr(studio_app.state, "_notify_shutdown", None)
+            if callable(notify_fn):
+                notify_fn()
+            super().handle_exit(sig, frame)
+
+    config = uvicorn.Config(
+        studio_app,
+        host=norm_host,
+        port=port,
+        log_level="warning",
+        timeout_graceful_shutdown=1,
+    )
+    server = _GracefulStudioServer(config)
+    server.run()
 
 
 @app.command()
