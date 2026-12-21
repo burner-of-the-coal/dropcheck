@@ -5,6 +5,7 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+from pathlib import Path
 import socket
 import subprocess
 import threading
@@ -653,10 +654,12 @@ def test_cli_windows_backslash_bracket_paths_preserve_backslashes(monkeypatch, t
         assert f"✕ Failed ingesting {trail}: {trail}" in rendered
 
     # 3. `watch` missing-folder error preserves trailing backslashes & brackets without MarkupError
+    # (On Windows, Path() normalizes a trailing separator on non-root paths while preserving `\[WIP]`.)
     missing_path = str(tmp_path / "[WIP]" / "missing") + "\\"
     r_missing = runner.invoke(app, ["watch", missing_path])
     assert r_missing.exit_code == 2, (r_missing.output, r_missing.exception)
-    assert f"Watch folder not found: {missing_path}" in Text.from_ansi(r_missing.stdout).plain
+    expected_missing = str(Path(missing_path).expanduser())
+    assert f"Watch folder not found: {expected_missing}" in Text.from_ansi(r_missing.stdout).plain
 
 
 def test_cli_exit_1_on_failure_with_json(monkeypatch, tmp_path):
