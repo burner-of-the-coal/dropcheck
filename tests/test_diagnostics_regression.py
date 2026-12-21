@@ -885,3 +885,324 @@ def test_phase_prescription_does_not_contradict_constructive_ho80():
         assert warn_nonpos["severity"] == "WARN"
         assert "for >0 dB constructive" in warn_nonpos["action"]
         assert "sum constructively" not in warn_nonpos["plain_english"]
+
+
+# --------------------------------------------------------------------------------------
+# v0.6.2 Finding #4: `dropcheck kb --drop-bar` reports the explicit window it actually measured
+# --------------------------------------------------------------------------------------
+
+
+def _write_kb_pair(tmp_path, n_beats: int, bpm: float = 142.0):
+    from _synth import synth_kb_pair
+
+    from dropcheck.core.io import write_pcm24_wav
+
+    k, b = synth_kb_pair(bpm=bpm, n_beats=n_beats, f0_hz=49.0, chirp=False)
+    kp, bp = tmp_path / "kick.wav", tmp_path / "bass.wav"
+    write_pcm24_wav(kp, k, sr=SR)
+    write_pcm24_wav(bp, b, sr=SR)
+    return kp, bp
+
+
+@pytest.mark.parametrize("bpm_arg", [142.0, None], ids=["explicit-bpm", "detected-bpm"])
+def test_f4_kb_drop_bar_window_metadata_is_explicit_bar(tmp_path, bpm_arg):
+    from dropcheck.core.pipeline import run_kb_check
+
+    kp, bp = _write_kb_pair(tmp_path, n_beats=64)  # 16 bars @ 142 BPM
+    rep = run_kb_check(kp, bp, bpm=bpm_arg, key="G1", drop_bar=3, drop_bars=4, sr=SR)
+    win = rep["window"]
+    assert win["mode"] == "explicit_bar"
+    assert win["drop_bar"] == 3 and win["drop_bars"] == 4
+    bar_s = 4.0 * 60.0 / float(rep["bpm"])
+    assert abs(win["start_s"] - 2.0 * bar_s) < 0.01
+    assert abs(win["dur_s"] - 4.0 * bar_s) < 0.01
+
+
+def test_f4_kb_without_drop_bar_keeps_full_clip_and_auto_window_modes(tmp_path):
+    from dropcheck.core.pipeline import run_kb_check
+
+    short_dir = tmp_path / "short"
+    short_dir.mkdir()
+    kp, bp = _write_kb_pair(short_dir, n_beats=16)  # 4 bars <= drop_bars + 4 -> whole clip
+    rep = run_kb_check(kp, bp, bpm=142.0, key="G1", drop_bars=4, sr=SR)
+    assert rep["window"]["mode"] == "full_clip" and "drop_bar" not in rep["window"]
+
+    long_dir = tmp_path / "long"
+    long_dir.mkdir()
+    kp, bp = _write_kb_pair(long_dir, n_beats=64)  # 16 bars > drop_bars + 4 -> auto-sliced loudest drop
+    rep = run_kb_check(kp, bp, bpm=142.0, key="G1", drop_bars=4, sr=SR)
+    assert rep["window"]["mode"] == "auto_active_drop" and "drop_bar" not in rep["window"]
+
+
+# --------------------------------------------------------------------------------------
+# v0.6.2 Finding #5: BPM confidence on long-breakdown 4/4 vs drumless ambient/synthapella
+# --------------------------------------------------------------------------------------
+
+
+def _bpm_pad(dur_s: float, sr: int = 24000, amp: float = 0.5, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(round(dur_s * sr)), dtype=np.float64) / sr
+    y = np.zeros_like(t)
+    for f in (55.0, 110.0, 164.8, 220.0, 261.6, 329.6, 440.0):
+        y += np.sin(2.0 * math.pi * f * (1.0 + 0.002 * rng.standard_normal()) * t + rng.uniform(0.0, 6.28)) * (
+            0.6 + 0.4 * np.sin(2.0 * math.pi * 0.07 * t + rng.uniform(0.0, 6.28))
+        )
+    return amp * y / float(np.max(np.abs(y)))
+
+
+def _bpm_kb_groove(
+    dur_s: float, bpm: float = 125.0, sr: int = 24000, amp: float = 0.35, click: bool = True
+) -> np.ndarray:
+    n = int(round(dur_s * sr))
+    x = np.zeros(n, dtype=np.float64)
+    spb = 60.0 * sr / bpm
+    t = np.arange(int(round(0.28 * sr)), dtype=np.float64) / sr
+    ph = 2.0 * math.pi * (50.0 * t + (120.0 * 0.025) * (1.0 - np.exp(-t / 0.025)))
+    kick = np.exp(-t / 0.085) * np.sin(ph)
+    if click:
+        kick += 0.3 * np.exp(-t / 0.002) * np.sin(2.0 * math.pi * 3000.0 * t)
+    b = 0
+    while True:
+        s = int(round(b * spb))
+        if s >= n:
+            break
+        e = min(n, s + len(kick))
+        x[s:e] += amp * kick[:e - s]
+        bs = s + int(round(0.5 * spb))
+        bl = int(round(0.45 * spb))
+        if bs + bl <= n:
+            tb = np.arange(bl, dtype=np.float64) / sr
+            env = np.minimum(1.0, tb / 0.005) * np.minimum(1.0, (bl / sr - tb) / 0.005)
+            x[bs:bs + bl] += 0.3 * amp * env * np.sin(2.0 * math.pi * 49.0 * tb)
+        b += 1
+    return x
+
+
+def test_f5_bpm_long_breakdown_with_louder_pad_intro_outro_stays_confident():
+    """A 4/4 kick+bass drop flanked by 3 minutes of louder beatless pads must still lock cleanly (confident=True)."""
+    from dropcheck.core.beatgrid import estimate_bpm_with_confidence
+
+    sr = 24000
+    sig = np.concatenate([
+        _bpm_pad(90.0, sr=sr, amp=0.75, seed=1),
+        _bpm_kb_groove(120.0, bpm=125.0, sr=sr, amp=0.30),
+        _bpm_pad(90.0, sr=sr, amp=0.75, seed=2),
+    ])
+    bpm, conf = estimate_bpm_with_confidence(sig, sr=sr)
+    assert bpm is not None and abs(bpm - 125.0) <= 0.25
+    assert conf >= 0.50
+
+
+def _probe_bpm_window(sig: np.ndarray, sr: int = 24000) -> tuple[float, float, float, float, float]:
+    """Run `_bpm_window_pulse` directly on a single <=24 s window and return `(bpm, acf, crest, width, lo_frac)`."""
+    from scipy.signal import butter, sosfilt
+    from dropcheck.core.beatgrid import _bpm_window_pulse
+
+    mono = np.asarray(sig, dtype=np.float64)
+    mono = mono - float(np.mean(mono))
+    lo = sosfilt(butter(4, [30.0, 160.0], btype="bandpass", fs=float(sr), output="sos"), mono)
+    hi = sosfilt(butter(4, [1500.0, min(8000.0, 0.45 * sr)], btype="bandpass", fs=float(sr), output="sos"), mono)
+    hop = max(1, int(round(sr / 500.0)))
+    eff_env_sr = float(sr) / float(hop)
+
+    def _on(arr: np.ndarray, win_ms: float) -> np.ndarray:
+        w_n = max(3, int(round(win_ms * 1e-3 * sr)))
+        cs = np.concatenate([[0.0], np.cumsum(arr * arr)])
+        idx = np.arange(0, len(arr) - w_n, hop)
+        rms = np.sqrt(np.maximum((cs[idx + w_n] - cs[idx]) / float(w_n), 0.0) + 1e-24)
+        d = np.maximum(0.0, rms[3:] - rms[:-3])
+        std = float(np.std(d))
+        return (d / std) if std > 1e-9 else np.zeros_like(d)
+
+    res = _bpm_window_pulse(_on(lo, 26.0), _on(hi, 8.0), eff_env_sr, 95.0, 175.0)
+    assert res is not None
+    lo_frac = float(np.mean(lo * lo) / max(float(np.var(mono)), 1e-24))
+    return (*res, lo_frac)
+
+
+def test_f5_bpm_drumless_arpeggiated_pad_and_solo_piano_are_unconfident():
+    """Drumless on-grid arpeggiated synth pads and solo treble piano chords must report bpm_confident=False (<0.25)."""
+    from dropcheck.core.beatgrid import (
+        _KICK_BAND_ENERGY_MIN,
+        _KICK_CREST_MIN,
+        _KICK_PULSE_WIDTH_MAX,
+        _PULSE_ACF_MIN,
+        estimate_bpm_with_confidence,
+    )
+
+    sr = 24000
+    dur_s = 24.0
+    n = int(round(dur_s * sr))
+
+    # 1. Sustained pad + sub drone + sharp 16th-note plucked arpeggio (zero kick transients)
+    arp = _bpm_pad(dur_s, sr=sr, amp=0.30, seed=3)
+    t = np.arange(n, dtype=np.float64) / sr
+    arp += 0.20 * np.sin(2.0 * math.pi * 41.2 * t)
+    s16 = 60.0 * sr / 124.0 / 4.0
+    notes = (329.6, 392.0, 493.9, 659.3, 493.9, 392.0)
+    tn = np.arange(int(round(0.18 * sr)), dtype=np.float64) / sr
+    k = 0
+    while True:
+        s = int(round(k * s16))
+        if s >= n:
+            break
+        f = notes[k % len(notes)]
+        pl = np.exp(-tn / 0.06) * sum(np.sin(2.0 * math.pi * h * f * tn) / h for h in range(1, 7))
+        e = min(n, s + len(pl))
+        arp[s:e] += 0.25 * pl[:e - s]
+        k += 1
+    _, acf_arp, crest_arp, width_arp, lf_arp = _probe_bpm_window(arp, sr=sr)
+    assert acf_arp >= _PULSE_ACF_MIN and lf_arp >= _KICK_BAND_ENERGY_MIN
+    assert crest_arp < _KICK_CREST_MIN or width_arp > _KICK_PULSE_WIDTH_MAX
+    _, conf_arp = estimate_bpm_with_confidence(arp, sr=sr)
+    assert conf_arp < 0.25
+
+    # 2. Solo percussive treble piano chords on a strict 125 BPM grid: passes ACF, crest, AND width via filter
+    # leakage, and is rejected ONLY by the 30-160 Hz energy share gate (`lo_frac < _KICK_BAND_ENERGY_MIN`).
+    piano = np.zeros(n, dtype=np.float64)
+    spb = 60.0 * sr / 125.0
+    tp = np.arange(int(round(0.9 * sr)), dtype=np.float64) / sr
+    chords = ((261.6, 329.6, 392.0), (293.7, 349.2, 440.0), (246.9, 293.7, 392.0), (261.6, 329.6, 440.0))
+    b = 0
+    while True:
+        s = int(round(b * spb))
+        if s >= n:
+            break
+        env = np.minimum(1.0, tp / 0.008) * np.exp(-tp / 0.35)
+        ch = sum(np.sin(2.0 * math.pi * f * tp) + 0.35 * np.sin(4.0 * math.pi * f * tp) for f in chords[(b // 4) % 4])
+        e = min(n, s + len(tp))
+        piano[s:e] += 0.18 * (env * ch)[:e - s]
+        b += 1
+    _, acf_p, crest_p, width_p, lf_p = _probe_bpm_window(piano, sr=sr)
+    assert acf_p >= _PULSE_ACF_MIN and crest_p >= _KICK_CREST_MIN and width_p <= _KICK_PULSE_WIDTH_MAX
+    assert lf_p < _KICK_BAND_ENERGY_MIN
+    _, conf_piano = estimate_bpm_with_confidence(piano, sr=sr)
+    assert conf_piano < 0.25
+
+
+def test_f5_bpm_slow_swelling_synthapella_and_isolated_drum_section_are_unconfident():
+    """Verify each impulse gate in isolation via `_bpm_window_pulse`: broad synth swell fails ONLY width,
+    diffuse low rumble fails ONLY crest, and brief isolated drum section fails ONLY coverage ramp."""
+    from scipy.signal import butter, sosfilt
+    from dropcheck.core.beatgrid import (
+        _KICK_BAND_ENERGY_MIN,
+        _KICK_CREST_MIN,
+        _KICK_PULSE_WIDTH_MAX,
+        _PULSE_ACF_MIN,
+        estimate_bpm_with_confidence,
+    )
+
+    sr = 24000
+    dur_s = 24.0
+    n = int(round(dur_s * sr))
+    t = np.arange(n, dtype=np.float64) / sr
+    bpm = 121.0
+    spb = 60.0 * sr / bpm
+    tn = np.arange(int(round(0.05 * sr)), dtype=np.float64) / sr
+
+    # 1. Broad synthapella rise (35% of beat ramp -> passes lo_frac, ACF, AND crest, fails ONLY width <= 0.20)
+    ph = (t * bpm / 60.0) % 1.0
+    env_wide = np.where(ph < 0.35, ph / 0.35, np.exp(-(ph - 0.35) / 0.15))
+    swell = 0.50 * env_wide * np.sin(2.0 * math.pi * 65.4 * t)
+    for bi in range(int(dur_s * bpm / 60.0)):
+        s = int(round(bi * spb))
+        e = min(n, s + len(tn))
+        swell[s:e] += 0.20 * np.exp(-tn[:e - s] / 0.01) * np.sin(2.0 * math.pi * 3000.0 * tn[:e - s])
+    _, acf_s, crest_s, width_s, lf_s = _probe_bpm_window(swell, sr=sr)
+    assert acf_s >= _PULSE_ACF_MIN and lf_s >= _KICK_BAND_ENERGY_MIN and crest_s >= _KICK_CREST_MIN
+    assert width_s > _KICK_PULSE_WIDTH_MAX
+    _, conf_swell = estimate_bpm_with_confidence(swell, sr=sr)
+    assert conf_swell < 0.25
+
+    # 2. Diffuse 40-130 Hz rumble + faint beat tap + click -> passes lo_frac, ACF, AND width, fails ONLY crest >= 2.5
+    rng = np.random.default_rng(11)
+    rumble = 0.35 * sosfilt(butter(4, [40.0, 130.0], btype="bandpass", fs=sr, output="sos"), rng.standard_normal(n))
+    for bi in range(int(dur_s * bpm / 60.0)):
+        s = int(round(bi * spb))
+        e = min(n, s + len(tn))
+        rumble[s:e] += 0.20 * np.exp(-tn[:e - s] / 0.01) * np.sin(2.0 * math.pi * 3000.0 * tn[:e - s])
+        tk = np.arange(min(int(0.06 * sr), n - s), dtype=np.float64) / sr
+        rumble[s:s + len(tk)] += 0.055 * np.exp(-tk / 0.02) * np.sin(2.0 * math.pi * 70.0 * tk)
+    _, acf_r, crest_r, width_r, lf_r = _probe_bpm_window(rumble, sr=sr)
+    assert acf_r >= _PULSE_ACF_MIN and lf_r >= _KICK_BAND_ENERGY_MIN and width_r <= _KICK_PULSE_WIDTH_MAX
+    assert crest_r < _KICK_CREST_MIN
+    _, conf_rumble = estimate_bpm_with_confidence(rumble, sr=sr)
+    assert conf_rumble < 0.25
+
+    # 3. Isolated 30 s drum section inside a 5.5 min beatless piece (< 20% pulse coverage -> unconfident)
+    isolated = np.concatenate([
+        _bpm_pad(150.0, sr=sr, amp=0.45, seed=4),
+        _bpm_kb_groove(30.0, bpm=116.0, sr=sr, amp=0.35),
+        _bpm_pad(150.0, sr=sr, amp=0.45, seed=5),
+    ])
+    _, conf_iso = estimate_bpm_with_confidence(isolated, sr=sr)
+    assert conf_iso < 0.25
+
+
+def test_f5_bpm_clickless_sub_kick_short_drop_stays_confident():
+    """A short 4/4 clickless pure-sub kick + bass drop must still pass the kick-band gate cleanly."""
+    from dropcheck.core.beatgrid import estimate_bpm_with_confidence
+
+    sr = 24000
+    sig = _bpm_kb_groove(16.0, bpm=140.0, sr=sr, amp=0.4, click=False)
+    bpm, conf = estimate_bpm_with_confidence(sig, sr=sr)
+    assert bpm is not None and abs(bpm - 140.0) <= 0.25
+    assert conf >= 0.50
+
+
+@pytest.mark.parametrize("true_bpm", [138.0, 142.0, 145.0])
+@pytest.mark.parametrize("bass_amp", [0.4, 0.7, 1.0])
+def test_f5_bpm_rolling16_psytrance_full_level_bass_locks_confidently(true_bpm: float, bass_amp: float):
+    """Rolling-16th psytrance kick + full-level bass (`synth_kb_pair`) must lock accurately with high confidence."""
+    from _synth import synth_kb_pair
+    from dropcheck.core.beatgrid import estimate_bpm_with_confidence
+
+    k, b = synth_kb_pair(bpm=true_bpm, n_beats=24, f0_hz=49.0, sr=SR, style="rolling_16th", bass_amp=bass_amp)
+    bpm, conf = estimate_bpm_with_confidence(k + b, sr=SR)
+    assert bpm is not None and abs(bpm - true_bpm) <= 0.25
+    assert conf >= 0.50
+
+
+def test_f5_bpm_extreme_bounds_short_clip_and_dc_offset_guards():
+    """Short clips with out-of-range BPM bounds return (None, 0.0) without crashing; invalid bounds raise ValueError;
+    DC offset neither breaks kick-band energy share nor marks constant DC active."""
+    from dropcheck.core.beatgrid import estimate_bpm_with_confidence
+
+    sr = 24000
+    # 3.1 s clip with min_bpm=10..15 (beat period 4..6 s > clip length -> lag1 >= len(acf)) must not crash
+    short = _bpm_kb_groove(3.1, bpm=125.0, sr=sr, amp=0.4)
+    assert estimate_bpm_with_confidence(short, sr=sr, min_bpm=10.0, max_bpm=15.0) == (None, 0.0)
+
+    # Invalid BPM ranges fail loudly with ValueError
+    for lo_b, hi_b in ((0.0, 120.0), (-10.0, 120.0), (140.0, 120.0), (float("nan"), 120.0)):
+        with pytest.raises(ValueError, match="Invalid BPM range"):
+            estimate_bpm_with_confidence(short, sr=sr, min_bpm=lo_b, max_bpm=hi_b)
+
+    # Pure constant DC is not active audio -> (None, 0.0)
+    assert estimate_bpm_with_confidence(np.full(sr * 10, 0.35, dtype=np.float64), sr=sr) == (None, 0.0)
+
+    # Step DC offset (groove at 0 DC + 60 s silent tail at +0.50 DC) cannot be cancelled by global mean subtraction:
+    # per-window DC-removed AC variance (`np.var`) keeps the groove's `lo_frac` intact and skips the silent DC tail.
+    groove = _bpm_kb_groove(24.0, bpm=125.0, sr=sr, amp=0.10)
+    dc_tail = np.full(sr * 60, 0.50, dtype=np.float64)
+    bpm, conf = estimate_bpm_with_confidence(np.concatenate([groove, dc_tail]), sr=sr)
+    assert bpm is not None and abs(bpm - 125.0) <= 0.25
+    assert conf >= 0.50
+
+    # A 1 s tail sliver past the last 12 s stride (37 s total) must not append a duplicate nearly-identical tail window.
+    from dropcheck.core import beatgrid as _bg
+
+    calls = 0
+    orig_pulse = _bg._bpm_window_pulse
+
+    def _counting_pulse(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_pulse(*args, **kwargs)
+
+    _bg._bpm_window_pulse = _counting_pulse
+    try:
+        estimate_bpm_with_confidence(_bpm_kb_groove(37.0, bpm=125.0, sr=sr, amp=0.35), sr=sr)
+    finally:
+        _bg._bpm_window_pulse = orig_pulse
+    assert calls == 2

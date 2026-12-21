@@ -217,6 +217,16 @@ def _round_signed_deg(deg: float, ndigits: int) -> float:
     return 0.0 if val == 0.0 else val
 
 
+def is_constructive_handoff_db(ho_cancel_db: float) -> bool:
+    """True when the serialized 80 ms handoff sum is strictly constructive (> 0.0 dB).
+
+    Matches the `ho_db <= 0.0` vs `> 0.0` split in `prescriptions.generate_prescriptions` (which reads
+    `round(ho_cancel, 3)` from the report), keeping `phase.status` (`WARN` vs `FAIL` when `abs_ph > 35°`
+    and sub is mono) in exact parity with prescription severity.
+    """
+    return round(float(ho_cancel_db), 3) > 0.0
+
+
 @dataclass(frozen=True)
 class PhaseDiagnostic:
     bpm: float
@@ -397,9 +407,14 @@ def analyze_kb_phase(
     sm_db = sub_st["side_to_mid_db"]
     if not phases:
         status = "NO_OVERLAP"
-    elif abs_ph <= 15.0 and ho_cancel > 0.0 and (sm_db is None or sm_db <= -40.0):
+    elif abs_ph <= 15.0 and is_constructive_handoff_db(ho_cancel) and (sm_db is None or sm_db <= -40.0):
         status = "PASS"
     elif abs_ph <= 35.0 and ho_cancel >= -0.5 and (sm_db is None or sm_db <= -30.0):
+        status = "WARN"
+    elif is_constructive_handoff_db(ho_cancel) and (sm_db is None or sm_db <= -30.0):
+        # Large boundary angle but the measured 80 ms handoff still sums constructively (> 0.0 dB, e.g.
+        # a gliding kick tail whose instantaneous phase drifts across the handoff): an alignment check,
+        # not a cancellation defect. Shares exact `> 0.0 dB` parity with `prescriptions.py`.
         status = "WARN"
     else:
         status = "FAIL"

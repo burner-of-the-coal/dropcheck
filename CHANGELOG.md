@@ -2,6 +2,18 @@
 
 All notable changes to `dropcheck` are documented in this file.
 
+## [0.6.2] - 2026-12-21
+
+### Fixed
+- **FFmpeg native AAC `+5–6 dB` transient blowup (`master_qc.py`, `doctor.py`, `pipeline.py`)**: Dynamically selects the best non-experimental AAC encoder (`aac_at` Apple CoreAudio → `libfdk_aac` → FFmpeg `aac -aac_coder fast -aac_tns 0`) and records `codec_encoders_used` and `codec_encoder_probe_error` transparently in `release_qc`, gate details, and `dropcheck doctor`. Eliminates fake `+7.5–8.6 dBTP` native-AAC encoder blowups on real commercial masters while probing encoders once in progressive Studio mode and propagating `JobCancelledError`.
+- **Honest headroom guideline `WARN` vs hard defect `FAIL` (`master_qc.py`, `prescriptions.py`, `cli/main.py`, `web/static/app.js`, `docs/physics-cheatsheet.md`)**: Separated mastering headroom guidelines (`WARN`: `-1.0`/`-0.5` to `0.0 dBTP` source peaks and `0.0` to `+1.5 dBTP` lossy codec ISP overshoot) from hard defects (`FAIL`: `> 0.0 dBTP` source inter-sample clipping, `> +1.5 dBTP` severe codec clipping, sample clipping, DC offset, hard-cut outro, stereo sub collapse) so spotless commercial masters pass with honest amber `WARN` badges and `PASS (with guideline warnings)` banners in CLI and Studio UI.
+- **Constructive gliding-kick `phase.status` parity (`phase.py`)**: Aligned top-level `phase.status` with `prescriptions.py` via `is_constructive_handoff_db()` so gliding psytrance kicks with `> 35°` boundary angle yet constructive 80 ms sum (`> 0.0 dB`) and mono sub return `WARN` instead of `FAIL`.
+- **`dropcheck kb --drop-bar` window metadata & 1-cent WLS pitch refinement (`pipeline.py`, `beatgrid.py`)**: `run_kb_check()` now emits `"mode": "explicit_bar"`, `"drop_bar"`, and `"drop_bars"` when `--drop-bar` is passed (matching `audit`), and `_refine_around()` adds an 11-point 1-cent micro-refinement locking G1 `49.00 Hz` within `±0.015 Hz`.
+- **Multi-window BPM confidence & kick-band impulse gate (`beatgrid.py`)**: Replaced single-window BPM confidence with active multi-window clustering + a 30–160 Hz kick-band impulse gate (`lo_frac`, folded onset crest, pulse width, and track coverage) with DC-removed variance and short-clip lag guards — keeping long-breakdown 4/4 tracks confident (`Stephan Bodzin - Powers of Ten`: `0.81`) while flagging drumless piano/ambient/synthapella tracks honestly unconfident (`0.00`).
+
+### Added
+- **Multi-album recursive discovery & dry-run `list` mode in `scripts/door_check.py`**: Automatically distinguishes DAW stem packs from nested multi-track album directories (with `--filter`, `--max-per-dir`, read-only `list`, `case.json` validation during discovery, NFC-normalized cross-platform golden filenames escaping Windows reserved device names, and stale-golden protection whenever discovery errors occur).
+
 ## [0.6.1] - 2026-12-21
 
 ### Added

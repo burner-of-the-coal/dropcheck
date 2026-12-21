@@ -307,6 +307,20 @@ def _estimate_wls_f0_from_segments(
                 best_fe_loc = fe
                 best_f_loc = float(f_cand)
                 best_hp_loc = hp
+        # 1-cent micro-refinement: 11 points spanning +/-5 cents (one 5-cent step either side) around the
+        # 5-cent optimum, so the result is no longer quantized to the 5-cent lattice (max error 0.5 cent,
+        # ~0.014 Hz at G1 = 49.00 Hz, instead of up to 2.5 cents / ~0.07 Hz).
+        f_mid = best_f_loc
+        micro = f_mid * (2.0 ** (np.linspace(-0.05, 0.05, 11) / 12.0))
+        micro = micro[(micro >= lo_hz) & (micro <= hi_hz)]
+        for f_cand in micro:
+            if float(f_cand) == f_mid:
+                continue
+            fe, hp = _wls_harmonic_fit(y_w, tt, sw, float(f_cand), n_harm=n_harm, sr=sr_eff)
+            if fe > best_fe_loc:
+                best_fe_loc = fe
+                best_f_loc = float(f_cand)
+                best_hp_loc = hp
         return best_f_loc, best_fe_loc, best_hp_loc
 
     best_f2, _, best_hp2 = _refine_around(best_f)
@@ -507,63 +521,36 @@ def detect_kick_beat_offset(x_lr: np.ndarray, bpm: float, sr: int = DEFAULT_SR) 
     return _wrap_near_zero(pk_body - int(round(0.025 * sr)), tol_s=0.003)
 
 
-def estimate_bpm_with_confidence(
-    x_lr: np.ndarray,
-    sr: int = DEFAULT_SR,
-    min_bpm: float = 95.0,
-    max_bpm: float = 175.0,
-) -> tuple[float | None, float]:
-    """Return `(bpm, confidence)` where `confidence` in `[0, 1]` reflects 4-on-the-floor pulse lock.
+# 4/4 pulse-lock confidence constants (see `estimate_bpm_with_confidence`). Each one is a measured property of the
+# audio, never a genre/song target: they gate *whether a kick-driven pulse exists*, not what it should sound like.
+_BPM_WIN_S: float = 24.0             # analysis window length (s); hop is half a window
+_BPM_ACTIVE_DB: float = 30.0         # windows > 30 dB below the loudest window are silence / fade tails, not content
+_PULSE_ACF_MIN: float = 0.28         # beat-lag onset autocorrelation a window needs to count as pulse-locked
+_KICK_BAND_ENERGY_MIN: float = 0.01  # 30-160 Hz energy >= 1% (-20 dB) of window energy (blocks treble filter leakage)
+_KICK_CREST_MIN: float = 2.5         # beat-folded 30-160 Hz onset-flux crest (peak / mean): impulsive, beat-locked attack
+_KICK_PULSE_WIDTH_MAX: float = 0.20  # max fraction of beat where folded 30-160 Hz onset flux >= 50% peak (FWHM <= 1/5 beat)
+_TEMPO_CLUSTER_TOL: float = 0.012    # windows within +/-1.2 % BPM belong to the same tempo (allows slow drift)
+_PULSE_COVERAGE_LO: float = 0.20     # pulse coverage at/below which confidence is 0 (an isolated drum section)
+_PULSE_COVERAGE_HI: float = 0.35     # pulse coverage at/above which confidence is the full median window lock
 
-    Uses a 26 ms smoothed low-band envelope (immune to 40–60 Hz sub carrier ripple) paired with an
-    8 ms high-transient click envelope at 500 Hz frame rate, then scores candidate BPMs directly
-    across multi-beat lags (k = 1..16) without integer-lag harmonic rounding drift.
+
+def _bpm_window_pulse(
+    o_lo: np.ndarray,
+    o_hi: np.ndarray,
+    eff_env_sr: float,
+    min_bpm: float,
+    max_bpm: float,
+) -> tuple[float, float, float, float] | None:
+    """Score one analysis window: `(bpm, acf_conf, kick_crest, kick_width)` or `None` (no pulse).
+
+    `o_lo` / `o_hi` are std-normalized positive-flux onset envelopes of the 30-160 Hz (26 ms RMS) and
+    1.5-8 kHz (8 ms RMS) bands at `eff_env_sr`.
     """
-    mono = to_mono(x_lr)
-    n = len(mono)
-    if n < int(round(3.0 * sr)) or float(np.sqrt(np.mean(mono * mono))) < 1e-5:
-        return None, 0.0
-
-    # Focus on the loudest ~24 s window so beatless intros/outros don't fool tempo detection
-    max_seg = int(round(24.0 * sr))
-    if n > max_seg:
-        step = max(1, int(round(2.0 * sr)))
-        best_s, best_e = 0, -1.0
-        for s in range(0, n - max_seg + 1, step):
-            e = float(np.mean(mono[s:s + max_seg] ** 2))
-            if e > best_e:
-                best_e = e
-                best_s = s
-        seg = mono[best_s:best_s + max_seg]
-    else:
-        seg = mono
-
-    sos_lo = butter(4, [30.0, 160.0], btype="bandpass", fs=float(sr), output="sos")
-    sos_hi = butter(4, [1500.0, min(8000.0, 0.45 * sr)], btype="bandpass", fs=float(sr), output="sos")
-    lo = sosfilt(sos_lo, seg)
-    hi = sosfilt(sos_hi, seg)
-
-    env_sr = 500.0
-    hop = max(1, int(round(sr / env_sr)))
-    eff_env_sr = float(sr) / float(hop)
-
-    def _smooth_onset(sig: np.ndarray, win_ms: float) -> np.ndarray:
-        p = sig * sig
-        w_n = max(3, int(round(win_ms * 1e-3 * sr)))
-        cs = np.concatenate([[0.0], np.cumsum(p)])
-        idx = np.arange(0, len(sig) - w_n, hop)
-        if len(idx) < 32:
-            return np.zeros(0, dtype=np.float64)
-        rms = np.sqrt(np.maximum((cs[idx + w_n] - cs[idx]) / float(w_n), 0.0) + 1e-24)
-        d = np.maximum(0.0, rms[3:] - rms[:-3])
-        std = float(np.std(d))
-        return (d / std) if std > 1e-9 else np.zeros_like(d)
-
-    o_lo = _smooth_onset(lo, win_ms=26.0)
-    o_hi = _smooth_onset(hi, win_ms=8.0)
+    if not (math.isfinite(min_bpm) and math.isfinite(max_bpm)) or min_bpm <= 0.0 or max_bpm < min_bpm:
+        raise ValueError(f"Invalid BPM range: min_bpm={min_bpm}, max_bpm={max_bpm}")
     m_len = min(len(o_lo), len(o_hi))
     if m_len < int(round(2.5 * eff_env_sr)):
-        return None, 0.0
+        return None
     o_lo, o_hi = o_lo[:m_len], o_hi[:m_len]
 
     hi_peakiness = float(np.max(o_hi)) if len(o_hi) else 0.0
@@ -572,67 +559,214 @@ def estimate_bpm_with_confidence(
     else:
         env = 0.80 * o_lo + 0.20 * o_hi
     if float(np.std(env)) < 1e-6:
-        return None, 0.0
+        return None
     env = env - float(np.mean(env))
 
     n_fft = 1 << int(math.ceil(math.log2(len(env) * 2)))
     spec = np.fft.rfft(env, n=n_fft)
     acf_raw = np.fft.irfft(spec * np.conj(spec), n=n_fft)[:len(env)]
     if acf_raw[0] <= 1e-12:
-        return None, 0.0
+        return None
     counts = np.arange(len(env), 0, -1, dtype=np.float64)
     acf = (acf_raw / counts) / (acf_raw[0] / float(len(env)))
 
-    harmonics = (1, 2, 3, 4, 5, 6, 8, 12, 16)
-    h_weights = (1.0, 0.90, 0.70, 0.85, 0.45, 0.45, 0.65, 0.40, 0.30)
+    if len(acf) < 3:
+        return None
+    # acf_max3[l] = max(acf[max(1, l - 1) .. l + 1]): +/-1 lag tolerance for every harmonic lag
+    acf_max3 = np.maximum(
+        np.maximum(np.concatenate([[acf[0]], acf[:-1]]), acf), np.concatenate([acf[1:], [acf[-1]]])
+    )
+    acf_max3[1] = max(float(acf[1]), float(acf[2]))
+
+    harmonics = np.array([1, 2, 3, 4, 5, 6, 8, 12, 16], dtype=np.float64)
+    h_weights = np.array([1.0, 0.90, 0.70, 0.85, 0.45, 0.45, 0.65, 0.40, 0.30], dtype=np.float64)
     max_valid_lag = int(0.75 * len(env))
 
-    def _score_bpm(cand_bpm: float) -> float:
-        spb_f = 60.0 * eff_env_sr / cand_bpm
-        num = 0.0
-        den = 0.0
-        for h, w in zip(harmonics, h_weights):
-            lg = int(round(h * spb_f))
-            if lg >= max_valid_lag:
-                break
-            lo_i = max(1, lg - 1)
-            hi_i = min(len(acf) - 1, lg + 1)
-            num += w * float(np.max(acf[lo_i:hi_i + 1]))
-            den += w
-        if den <= 0.0:
-            return -1e9
-        prior = math.exp(-0.5 * ((math.log2(cand_bpm / 132.0)) / 0.50) ** 2)
-        return (num / den) * prior
+    def _score_bpms(cands: np.ndarray) -> np.ndarray:
+        spb_f = 60.0 * eff_env_sr / cands
+        lags = np.rint(harmonics[None, :] * spb_f[:, None]).astype(np.int64)
+        valid = lags < max_valid_lag
+        vals = acf_max3[np.clip(lags, 1, len(acf_max3) - 1)]
+        num = np.sum(np.where(valid, h_weights[None, :] * vals, 0.0), axis=1)
+        den = np.sum(np.where(valid, h_weights[None, :], 0.0), axis=1)
+        prior = np.exp(-0.5 * (np.log2(cands / 132.0) / 0.50) ** 2)
+        return np.where(den > 0.0, (num / np.maximum(den, 1e-12)) * prior, -1e9)
 
     coarse_bpms = np.arange(float(min_bpm), float(max_bpm) + 0.01, 0.25)
-    best_bpm = float(coarse_bpms[0])
-    best_sc = -1e9
-    for cb in coarse_bpms:
-        sc = _score_bpm(float(cb))
-        if sc > best_sc:
-            best_sc = sc
-            best_bpm = float(cb)
+    if len(coarse_bpms) == 0:
+        return None
+    coarse_sc = _score_bpms(coarse_bpms)
+    ci = int(np.argmax(coarse_sc))
+    best_bpm, best_sc = float(coarse_bpms[ci]), float(coarse_sc[ci])
+    if best_sc <= -1e8:
+        return None
 
     fine_lo = max(float(min_bpm), best_bpm - 0.60)
     fine_hi = min(float(max_bpm), best_bpm + 0.60)
     fine_bpms = np.arange(fine_lo, fine_hi + 0.001, 0.02)
-    for fb in fine_bpms:
-        sc = _score_bpm(float(fb))
-        if sc > best_sc:
-            best_sc = sc
-            best_bpm = float(fb)
+    if len(fine_bpms):
+        fine_sc = _score_bpms(fine_bpms)
+        fi = int(np.argmax(fine_sc))
+        if float(fine_sc[fi]) > best_sc:
+            best_bpm = float(fine_bpms[fi])
 
     lag1 = int(round(60.0 * eff_env_sr / best_bpm))
     lo_i = max(1, lag1 - 2)
     hi_i = min(len(acf) - 1, lag1 + 2)
+    if lo_i > hi_i:
+        return None
     peak_acf = float(np.max(acf[lo_i:hi_i + 1]))
     if peak_acf < 0.08:
-        return None, 0.0
+        return None
 
     nearest_half = round(best_bpm * 2.0) / 2.0
     out_bpm = float(nearest_half) if abs(best_bpm - nearest_half) <= 0.12 else round(float(best_bpm), 2)
-    conf = max(0.0, min(1.0, peak_acf))
-    return out_bpm, round(conf, 3)
+
+    # Kick-band impulse gate: fold the 30-160 Hz onset-flux envelope over every beat at `out_bpm`
+    # (using the snapped tempo avoids 0.05-0.12 BPM ACF rounding drift from smearing the 50-beat fold).
+    # A 4/4 kick is an impulsive, beat-locked low-band attack; sustained/swelling bass, pads, arps and
+    # piano give a flat (low-crest) and/or smeared (wide-FWHM) onset fold.
+    spb_f = 60.0 * eff_env_sr / out_bpm
+    nb = int(round(spb_f))
+    starts = np.rint(np.arange(int(m_len // spb_f) + 1) * spb_f).astype(np.int64)
+    starts = starts[starts + nb <= m_len]
+    if len(starts) < 2 or nb < 4:
+        return None
+    grid = starts[:, None] + np.arange(nb)[None, :]
+    fold_on = np.mean(o_lo[grid], axis=0)
+    on_pk = float(np.max(fold_on))
+    on_mean = float(np.mean(fold_on))
+    crest = on_pk / on_mean if on_mean > 1e-12 else 0.0
+    width = float(np.mean(fold_on >= 0.5 * on_pk)) if on_pk > 1e-12 else 1.0
+
+    return out_bpm, max(0.0, min(1.0, peak_acf)), crest, width
+
+
+def estimate_bpm_with_confidence(
+    x_lr: np.ndarray,
+    sr: int = DEFAULT_SR,
+    min_bpm: float = 95.0,
+    max_bpm: float = 175.0,
+) -> tuple[float | None, float]:
+    """Return `(bpm, confidence)` where `confidence` in `[0, 1]` reflects sustained 4-on-the-floor kick-pulse lock.
+
+    Each 24 s window (half-window hop, covering the whole file; windows > 30 dB below the loudest one are
+    silence/fades and are skipped) is scored with a 26 ms smoothed 30-160 Hz onset envelope (immune to 40-60 Hz
+    sub carrier ripple) paired with an 8 ms 1.5-8 kHz click envelope at a 500 Hz frame rate, comparing candidate
+    BPMs directly across multi-beat lags (k = 1..16) without integer-lag harmonic rounding drift.
+
+    A window is *pulse-locked* only when its beat-lag autocorrelation is >= 0.28 AND it passes a kick-band impulse
+    gate: the 30-160 Hz band must carry >= 1 % (-20 dB) of the window's energy (blocking filter leakage from
+    treble-only piano/hi-hat/vocal tracks), its beat-folded onset flux must peak >= 2.5x its mean, and its
+    >= 50 %-peak onset width must stay <= 20 % of a beat (an impulsive, beat-synchronous kick attack). Drumless
+    pads, arps, sustained/swelling basslines, synthapellas and solo piano fail this gate even when their notes
+    are on-grid, so they cannot fake a 4/4 lock from hi-band note attacks or broad synth swells.
+
+    The BPM is the dominant tempo (+/-1.2 %) among pulse-locked windows. Confidence is the median window lock of
+    that tempo, scaled by its *coverage* (share of active windows): 0 at <= 20 % (an isolated drum section in an
+    otherwise rubato / beatless piece), full at >= 35 % — so a 4/4 track is not diluted by a long beatless
+    breakdown, and a loud beatless climax cannot hide the drums. With no pulse-locked window the best-scoring
+    window's BPM is still returned, explicitly with confidence `0.0` (never a fabricated lock).
+    """
+    if not (math.isfinite(min_bpm) and math.isfinite(max_bpm)) or min_bpm <= 0.0 or max_bpm < min_bpm:
+        raise ValueError(f"Invalid BPM range: min_bpm={min_bpm}, max_bpm={max_bpm}")
+    mono = to_mono(x_lr)
+    n = len(mono)
+    if n < int(round(3.0 * sr)) or not np.all(np.isfinite(mono)) or float(np.std(mono)) < 1e-5:
+        return None, 0.0
+    mono = mono - float(np.mean(mono))
+
+    sos_lo = butter(4, [30.0, 160.0], btype="bandpass", fs=float(sr), output="sos")
+    sos_hi = butter(4, [1500.0, min(8000.0, 0.45 * sr)], btype="bandpass", fs=float(sr), output="sos")
+    lo = sosfilt(sos_lo, mono)
+    hi = sosfilt(sos_hi, mono)
+
+    env_sr = 500.0
+    hop = max(1, int(round(sr / env_sr)))
+    eff_env_sr = float(sr) / float(hop)
+
+    def _rms_env(sig: np.ndarray, win_ms: float) -> np.ndarray:
+        w_n = max(3, int(round(win_ms * 1e-3 * sr)))
+        cs = np.concatenate([[0.0], np.cumsum(sig * sig)])
+        idx = np.arange(0, len(sig) - w_n, hop)
+        return np.sqrt(np.maximum((cs[idx + w_n] - cs[idx]) / float(w_n), 0.0) + 1e-24)
+
+    def _onset(rms: np.ndarray) -> np.ndarray:
+        if len(rms) < 32:
+            return np.zeros(0, dtype=np.float64)
+        d = np.maximum(0.0, rms[3:] - rms[:-3])
+        std = float(np.std(d))
+        return (d / std) if std > 1e-9 else np.zeros_like(d)
+
+    r_lo_all = _rms_env(lo, 26.0)
+    r_hi_all = _rms_env(hi, 8.0)
+
+    win_n = int(round(_BPM_WIN_S * sr))
+    if n > win_n:
+        step = max(1, win_n // 2)
+        starts = list(range(0, n - win_n + 1, step))
+        # Only append a final tail-aligned window when it covers at least half a stride of new audio,
+        # avoiding double-weighting the last 24 s in track coverage for a tiny tail sliver.
+        if (n - win_n) - starts[-1] >= step // 2:
+            starts.append(n - win_n)
+    else:
+        starts = [0]
+        win_n = n
+    # Use DC-removed window AC variance (`np.var`) so a DC offset never shrinks `lo_frac` or marks silent DC active.
+    cs_lo_pwr = np.concatenate([[0.0], np.cumsum(lo * lo)])
+    win_e = [float(np.var(mono[s:s + win_n])) for s in starts]
+    win_db = [10.0 * math.log10(max(e, 1e-24)) for e in win_e]
+    loudest_db = max(win_db)
+    # Same frame count per window as a standalone analysis of that window (identical result for short clips)
+    n_fr_lo = len(range(0, win_n - max(3, int(round(26.0e-3 * sr))), hop))
+    n_fr_hi = len(range(0, win_n - max(3, int(round(8.0e-3 * sr))), hop))
+
+    results: list[tuple[float, float, float, float, float] | None] = []
+    for s, we, wdb in zip(starts, win_e, win_db):
+        if wdb < loudest_db - _BPM_ACTIVE_DB:
+            continue
+        f0 = s // hop
+        r_lo_w = r_lo_all[f0:f0 + n_fr_lo]
+        r_hi_w = r_hi_all[f0:f0 + n_fr_hi]
+        o_lo_w = _onset(r_lo_w)
+        o_hi_w = _onset(r_hi_w)
+        res = _bpm_window_pulse(o_lo_w, o_hi_w, eff_env_sr, float(min_bpm), float(max_bpm))
+        if res is None:
+            results.append(None)
+        else:
+            lo_frac = ((cs_lo_pwr[s + win_n] - cs_lo_pwr[s]) / float(win_n)) / max(we, 1e-24)
+            results.append((*res, float(lo_frac)))
+
+    scored = [r for r in results if r is not None]
+    if not scored:
+        return None, 0.0
+    pulse = [
+        r for r in scored
+        if (
+            r[1] >= _PULSE_ACF_MIN
+            and r[2] >= _KICK_CREST_MIN
+            and r[3] <= _KICK_PULSE_WIDTH_MAX
+            and r[4] >= _KICK_BAND_ENERGY_MIN
+        )
+    ]
+    if not pulse:
+        best_any = max(scored, key=lambda r: r[1])
+        return best_any[0], 0.0
+
+    best_cluster: list[tuple[float, float, float, float, float]] = []
+    best_cluster_sc = -1.0
+    for ref in pulse:
+        members = [r for r in pulse if abs(r[0] - ref[0]) <= _TEMPO_CLUSTER_TOL * ref[0]]
+        sc = sum(r[1] for r in members)
+        if sc > best_cluster_sc:
+            best_cluster_sc = sc
+            best_cluster = members
+    coverage = len(best_cluster) / float(len(results))
+    ramp = (coverage - _PULSE_COVERAGE_LO) / (_PULSE_COVERAGE_HI - _PULSE_COVERAGE_LO)
+    ramp = max(0.0, min(1.0, ramp))
+    out_bpm = max(best_cluster, key=lambda r: r[1])[0]
+    conf = float(np.median([r[1] for r in best_cluster])) * ramp
+    return out_bpm, round(max(0.0, min(1.0, conf)), 3)
 
 
 def estimate_bpm(

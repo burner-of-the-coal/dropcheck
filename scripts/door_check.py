@@ -7,33 +7,55 @@ golden JSON snapshots under `<door_dir>/.goldens/<case>.json`, and fails
 loudly on phase drift (> 0.5 deg circular), loudness / ho80 drift (> 0.2 dB),
 any severity/status flip, missing/extra goldens, or corrupt snapshots.
 
+Discovery (DAW-agnostic, filename/folder based only):
+  * Top-level audio files are standalone master cases (case_id = file name).
+  * A directory is ONE bounce/stem-pack case when it contains a `case.json`
+    (`"mode": "stems"` / `"stems": true`, or any legacy per-case config), or when
+    it has no audio sub-directories and its files look like DAW stems (a
+    recognized kick + bass pair, or every non-master file has a recognized stem
+    role, or only master/premaster bounces) rather than numbered album tracks.
+  * Every other directory (albums, discographies, `Disc 1/`, ...) is recursed
+    and each audio file becomes its own `album_track` case whose case_id is its
+    POSIX relative path (`Artist - Album/Disc 1/01. Song.flac`). Golden file
+    names percent-encode `/`, `\\`, `%` and other reserved characters so they
+    stay flat, collision-free and portable. Use `"mode": "tracks"` in a
+    `case.json` to force track discovery for a folder.
+  * Hidden entries (`.parts`, `.DS_Store`, `.goldens`), temp files and
+    non-audio files (cover art, `.cue`, `.log`, `.m3u`, Finder aliases) are
+    ignored and counted explicitly in the report.
+
 Exit codes:
   0  Pass (all cases match frozen goldens, or freeze succeeded cleanly)
   1  Regression, missing/extra/corrupt golden, or analysis failure
-  2  Usage error or missing/empty door folder
+  2  Usage error, missing/empty door folder, or a selection matching zero cases
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+import fnmatch
+import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
+import re
 import sys
 import tempfile
 from typing import Any
+import unicodedata
 
 from rich.console import Console
-from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 try:
     from dropcheck.core.master_qc import check_release_readiness
     from dropcheck.core.pipeline import AUDIO_EXTS, run_mix_audit, run_quick_master_check
+    from dropcheck.core.stems import classify_stem_role
     from dropcheck.core.watcher import classify_bounce_folder, is_audio_file, is_ignored_path
 except ImportError:
     _SRC_DIR = Path(__file__).resolve().parent.parent / "src"
@@ -41,6 +63,7 @@ except ImportError:
         sys.path.insert(0, str(_SRC_DIR))
     from dropcheck.core.master_qc import check_release_readiness
     from dropcheck.core.pipeline import AUDIO_EXTS, run_mix_audit, run_quick_master_check
+    from dropcheck.core.stems import classify_stem_role
     from dropcheck.core.watcher import classify_bounce_folder, is_audio_file, is_ignored_path
 
 GOLDEN_SCHEMA_VERSION = 1
@@ -64,7 +87,27 @@ _ALLOWED_CASE_CONFIG_KEYS = frozenset({
     "check_codecs",
     "kick_name",
     "bass_name",
+    "mode",
+    "stems",
 })
+_CASE_MODES = frozenset({"stems", "tracks"})
+_TRACKS_MODE_ALLOWED_KEYS = frozenset({"mode", "stems"})
+# Numbered album-track filename patterns: "01. Song", "01 - Song", "1-01 Song", "01-Artist - Song",
+# "01) Song", "A1. Song". (DAW stem exports such as "01_kick" / "01-kick" / "02_bass" do NOT match.)
+_ALBUM_TRACK_RE = re.compile(
+    r"^(?:\d{1,3}\.\s*\S|\d{1,3}\s+-\s+\S|\d{1,2}-\d{1,3}[.\s]|\d{1,3}-[^/\n]+\s-\s|\d{1,3}\)\s*\S|[A-Ha-h]\d{1,2}\.\s+\S)"
+)
+# Characters percent-encoded in golden file names (path separators, the escape char itself,
+# and characters that are illegal in Windows file names).
+_GOLDEN_RESERVED_CHARS = frozenset('%/\\:*?"<>|')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_GOLDEN_NAME_MAX_BYTES = 180
+_GOLDEN_NAME_PREFIX_BYTES = 120
+_ALBUM_TRACK_KIND = "album_track"
 _ALLOWED_BASS_STYLES = frozenset({"rolling_16th", "offbeat_8th", "sustained_sub"})
 
 
@@ -76,11 +119,49 @@ class CorruptGoldenError(ValueError):
 class DoorCase:
     case_id: str
     path: Path
-    case_kind: str  # "master_file" | "stems_folder" | "stems_and_master_folder" | "empty_folder"
+    # "master_file" | "album_track" | "stems_folder" | "stems_and_master_folder"
+    # | "empty_folder" | "unreadable_folder" | "broken_link" | "config_error"
+    case_kind: str
     stems_dir: Path | None
     master_path: Path | None
     premaster_path: Path | None
     audio_files: tuple[str, ...]
+    discovery_error: str | None = None
+
+
+@dataclass
+class DiscoveryResult:
+    """Full discovery outcome: cases plus every entry that was explicitly ignored (zero silent skips)."""
+
+    cases: list[DoorCase] = field(default_factory=list)
+    ignored_hidden: list[str] = field(default_factory=list)
+    ignored_non_audio: list[str] = field(default_factory=list)
+    ignored_dirs: list[str] = field(default_factory=list)
+    ignored_duplicate_dirs: list[str] = field(default_factory=list)
+
+    def summary(self) -> dict[str, Any]:
+        kinds: dict[str, int] = defaultdict(int)
+        for c in self.cases:
+            kinds[c.case_kind] += 1
+        return {
+            "n_discovered": len(self.cases),
+            "case_kinds": dict(sorted(kinds.items())),
+            "n_discovery_errors": sum(1 for c in self.cases if _case_error(c) is not None),
+            "ignored": {
+                "hidden_or_temp": len(self.ignored_hidden),
+                "non_audio_files": len(self.ignored_non_audio),
+                "non_audio_dirs": len(self.ignored_dirs),
+                "duplicate_or_looping_dirs": len(self.ignored_duplicate_dirs),
+            },
+        }
+
+    def ignored_paths(self) -> dict[str, list[str]]:
+        return {
+            "hidden_or_temp": list(self.ignored_hidden),
+            "non_audio_files": list(self.ignored_non_audio),
+            "non_audio_dirs": list(self.ignored_dirs),
+            "duplicate_or_looping_dirs": list(self.ignored_duplicate_dirs),
+        }
 
 
 def circular_angle_delta_deg(a: float, b: float) -> float:
@@ -121,69 +202,178 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
+def case_id_for_relpath(rel: PurePath | str) -> str:
+    """OS-independent case_id: NFC-normalized POSIX relative path (Windows `\\` parts become `/`)."""
+    parts = rel.parts if isinstance(rel, PurePath) else PurePath(rel).parts
+    if not parts:
+        raise ValueError("Empty relative path cannot form a case_id")
+    return "/".join(_nfc(p) for p in parts)
+
+
+def golden_filename_for(case_id: str) -> str:
+    """Map a case_id to a flat, portable, collision-free golden file name (`<encoded>.json`).
+
+    Percent-encodes `%`, path separators (`/`, `\\`), Windows-illegal characters, control
+    characters, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`,
+    `LPT1-9`), so `a/b.wav`, `a\\b.wav`, `a%2Fb.wav`, and `CON.wav` map to distinct safe names.
+    Plain top-level names (e.g. `solo_master.wav`) are unchanged. Over-long names are truncated
+    with a SHA-256 suffix of the full case_id so they stay below common 255-byte file name limits.
+    """
+    if not isinstance(case_id, str) or not case_id:
+        raise ValueError(f"Invalid case_id for golden path: {case_id!r}")
+    norm = _nfc(case_id)
+    tokens = [
+        f"%{ord(ch):02X}" if (ch in _GOLDEN_RESERVED_CHARS or ord(ch) < 32 or ord(ch) == 127) else ch
+        for ch in norm
+    ]
+    encoded = "".join(tokens)
+    first_seg = encoded.split(".", 1)[0]
+    if first_seg.upper() in _WINDOWS_RESERVED_NAMES:
+        tokens[0] = f"%{ord(norm[0]):02X}"
+        encoded = "".join(tokens)
+    if len(encoded.encode("utf-8")) > _GOLDEN_NAME_MAX_BYTES:
+        prefix: list[str] = []
+        n_bytes = 0
+        for tok in tokens:
+            tok_bytes = len(tok.encode("utf-8"))
+            if n_bytes + tok_bytes > _GOLDEN_NAME_PREFIX_BYTES:
+                break
+            prefix.append(tok)
+            n_bytes += tok_bytes
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+        encoded = "".join(prefix).rstrip(" .") + f"~{digest}"
+    return f"{encoded}.json"
+
+
+def _decode_golden_stem(stem: str) -> str:
+    """Best-effort inverse of `golden_filename_for` (exact unless the name was hash-truncated)."""
+    return re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), stem)
+
+
 def golden_path_for(door_dir: Path, case_id: str) -> Path:
     goldens_dir = door_dir / GOLDENS_DIRNAME
-    candidate = goldens_dir / f"{case_id}.json"
+    candidate = goldens_dir / golden_filename_for(case_id)
     if candidate.parent != goldens_dir:
         raise ValueError(f"Invalid case_id for golden path: {case_id!r}")
     return candidate
 
 
-def discover_cases(door_dir: Path) -> list[DoorCase]:
-    """Discover all top-level audio files and bounce subfolders inside `door_dir`."""
-    cases: list[DoorCase] = []
-    for entry in sorted(door_dir.iterdir(), key=lambda p: p.name):
-        if entry.name == GOLDENS_DIRNAME or is_ignored_path(entry):
+def _case_error(case: DoorCase) -> str | None:
+    if case.discovery_error:
+        return case.discovery_error
+    if case.case_kind == "empty_folder":
+        return f"Case folder '{case.case_id}' contains no supported audio files"
+    return None
+
+
+@dataclass
+class _DirNode:
+    path: Path
+    rel: tuple[str, ...]
+    audio: list[Path] = field(default_factory=list)
+    children: list["_DirNode"] = field(default_factory=list)
+    has_case_json: bool = False
+    error: str | None = None
+    error_kind: str | None = None
+
+    @property
+    def has_content(self) -> bool:
+        """True when this subtree holds audio OR an error that must be reported (never skipped silently)."""
+        return self.error is not None or bool(self.audio) or any(c.has_content for c in self.children)
+
+
+def _rel_str(rel: tuple[str, ...]) -> str:
+    return case_id_for_relpath(PurePath(*rel)) if rel else "."
+
+
+def _dir_identity(path: Path) -> tuple[Any, ...]:
+    """Stable directory identity using `(st_dev, st_ino)` with `realpath` fallback."""
+    try:
+        st = path.stat()
+        if st.st_ino != 0:
+            return ("ino", st.st_dev, st.st_ino)
+    except OSError:
+        pass
+    try:
+        return ("path", os.path.realpath(path))
+    except OSError:
+        return ("abs", str(path.absolute()))
+
+
+def _collect_real_dir_identities(root: Path) -> set[tuple[Any, ...]]:
+    """Collect identities of all real (non-symlink) directories under `root` so real dirs precede symlinks."""
+    real_ids: set[tuple[Any, ...]] = {_dir_identity(root)}
+    stack: list[Path] = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
             continue
-        if entry.is_file():
-            if entry.suffix.lower() not in AUDIO_EXTS:
+        for entry in entries:
+            if entry.name == GOLDENS_DIRNAME or is_ignored_path(entry):
                 continue
-            cases.append(
-                DoorCase(
-                    case_id=entry.name,
-                    path=entry,
-                    case_kind="master_file",
-                    stems_dir=None,
-                    master_path=entry,
-                    premaster_path=None,
-                    audio_files=(entry.name,),
-                )
-            )
-        elif entry.is_dir():
-            stems_dir, master_path, premaster_path = classify_bounce_folder(entry)
-            rel_audio = tuple(
-                p.relative_to(entry).as_posix()
-                for p in sorted(entry.iterdir(), key=lambda x: x.name)
-                if is_audio_file(p)
-            )
-            if stems_dir is None and master_path is None and premaster_path is None:
-                case_kind = "empty_folder"
-            elif stems_dir is not None and master_path is not None:
-                case_kind = "stems_and_master_folder"
-            elif stems_dir is not None:
-                case_kind = "stems_folder"
+            if not entry.is_symlink() and entry.is_dir():
+                ident = _dir_identity(entry)
+                if ident not in real_ids:
+                    real_ids.add(ident)
+                    stack.append(entry)
+    return real_ids
+
+
+def _build_tree(
+    path: Path,
+    rel: tuple[str, ...],
+    result: DiscoveryResult,
+    visited: set[tuple[Any, ...]],
+    real_dirs: set[tuple[Any, ...]],
+) -> _DirNode:
+    """Scan a directory tree once (sorted, deterministic), following symlinked dirs with loop guards."""
+    node = _DirNode(path=path, rel=rel)
+    try:
+        entries = sorted(path.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        node.error = f"Cannot read folder '{_rel_str(rel)}': {type(exc).__name__}: {exc}"
+        node.error_kind = "unreadable_folder"
+        return node
+    for entry in entries:
+        child_rel = rel + (entry.name,)
+        rel_s = _rel_str(child_rel)
+        if entry.name == GOLDENS_DIRNAME or is_ignored_path(entry):
+            result.ignored_hidden.append(rel_s)
+            continue
+        if entry.name == CASE_CONFIG_FILENAME:
+            if entry.is_file():
+                node.has_case_json = True
+            continue
+        if entry.is_dir():
+            ident = _dir_identity(entry)
+            if (entry.is_symlink() and ident in real_dirs) or ident in visited:
+                result.ignored_duplicate_dirs.append(rel_s)
+                continue
+            visited.add(ident)
+            node.children.append(_build_tree(entry, child_rel, result, visited, real_dirs))
+        elif entry.is_file():
+            if entry.suffix.lower() in AUDIO_EXTS:
+                node.audio.append(entry)
             else:
-                case_kind = "master_file"
-            cases.append(
-                DoorCase(
-                    case_id=entry.name,
-                    path=entry,
-                    case_kind=case_kind,
-                    stems_dir=stems_dir,
-                    master_path=master_path,
-                    premaster_path=premaster_path,
-                    audio_files=rel_audio,
-                )
-            )
-    return cases
+                result.ignored_non_audio.append(rel_s)
+        elif entry.is_symlink():
+            broken = _DirNode(path=entry, rel=child_rel)
+            broken.error = f"Broken symlink '{rel_s}' (target missing or unreadable)"
+            broken.error_kind = "broken_link"
+            node.children.append(broken)
+        else:
+            result.ignored_non_audio.append(rel_s)
+    return node
 
 
-def _load_case_config(case: DoorCase) -> dict[str, Any]:
-    if not case.path.is_dir():
-        return {}
-    cfg_path = case.path / CASE_CONFIG_FILENAME
-    if not cfg_path.exists():
-        return {}
+def _parse_and_validate_case_config(cfg_path: Path) -> dict[str, Any]:
+    """Read and strictly validate a `case.json` file (shared by discovery and analysis)."""
     try:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -221,8 +411,285 @@ def _load_case_config(case: DoorCase) -> dict[str, Any]:
         if name_key in raw and raw[name_key] is not None:
             if not isinstance(raw[name_key], str) or not raw[name_key].strip():
                 raise ValueError(f"{cfg_path.name}: '{name_key}' must be a non-empty string or null")
+    if "mode" in raw and (not isinstance(raw["mode"], str) or raw["mode"] not in _CASE_MODES):
+        raise ValueError(f"{cfg_path.name}: 'mode' must be one of {sorted(_CASE_MODES)}")
+    if "stems" in raw and not isinstance(raw["stems"], bool):
+        raise ValueError(f"{cfg_path.name}: 'stems' must be a boolean")
 
+    mode = raw.get("mode")
+    stems = raw.get("stems")
+    wants_tracks = mode == "tracks" or stems is False
+    wants_stems = mode == "stems" or stems is True
+    if wants_tracks and wants_stems:
+        raise ValueError(f"{cfg_path.name}: conflicting 'mode'={mode!r} and 'stems'={stems!r}")
+    if wants_tracks:
+        extra = sorted(set(raw) - _TRACKS_MODE_ALLOWED_KEYS)
+        if extra:
+            raise ValueError(
+                f"{cfg_path.name}: tracks mode only accepts 'mode'/'stems' "
+                f"(per-case keys {', '.join(extra)} cannot apply to multiple tracks)"
+            )
     return raw
+
+
+def _read_case_mode(node: _DirNode) -> tuple[str, str | None]:
+    """Return (`"none"|"legacy"|"stems"|"tracks"|"error"`, config_error) from a folder's case.json.
+
+    Validates `case.json` read-only during discovery so `run_list` fails loudly on invalid configs.
+    """
+    if not node.has_case_json:
+        return "none", None
+    cfg_path = node.path / CASE_CONFIG_FILENAME
+    try:
+        raw = _parse_and_validate_case_config(cfg_path)
+    except ValueError as exc:
+        return "error", str(exc)
+    if raw.get("mode") == "tracks" or raw.get("stems") is False:
+        return "tracks", None
+    if raw.get("mode") == "stems" or raw.get("stems") is True:
+        return "stems", None
+    return "legacy", None
+
+
+def _looks_like_bounce_folder(folder: Path, audio: list[Path]) -> bool:
+    """Heuristic (filenames only): DAW stem pack / bounce folder vs numbered album-track folder."""
+    if not audio:
+        return False
+    n_numbered = sum(1 for p in audio if _ALBUM_TRACK_RE.match(unicodedata.normalize("NFC", p.stem)))
+    if n_numbered * 2 >= len(audio):
+        return False
+    _, master_p, premaster_p = classify_bounce_folder(folder)
+    others = [p for p in audio if p != master_p and p != premaster_p]
+    if not others:
+        return master_p is not None or premaster_p is not None
+    if len(audio) == 1:
+        return False
+    roles = [classify_stem_role(p.stem) for p in others]
+    if "kick" in roles and "bass" in roles:
+        return True
+    return len(others) >= 2 and all(r != "other" for r in roles)
+
+
+def _bounce_case(node: _DirNode, case_id: str, *, explicit_stems: bool) -> DoorCase:
+    stems_dir, master_path, premaster_path = classify_bounce_folder(node.path)
+    rel_audio = tuple(p.name for p in node.audio if is_audio_file(p))
+    if stems_dir is None and master_path is None and premaster_path is None:
+        case_kind = "empty_folder"
+    elif stems_dir is not None and master_path is not None:
+        case_kind = "stems_and_master_folder"
+    elif stems_dir is not None:
+        case_kind = "stems_folder"
+    else:
+        case_kind = "master_file"
+    err = None
+    if explicit_stems and case_kind not in ("stems_folder", "stems_and_master_folder", "empty_folder"):
+        err = (
+            f"Case folder '{case_id}': {CASE_CONFIG_FILENAME} declares stems mode, "
+            "but no stem files were found (only master/premaster audio)"
+        )
+    return DoorCase(
+        case_id=case_id,
+        path=node.path,
+        case_kind=case_kind,
+        stems_dir=stems_dir,
+        master_path=master_path,
+        premaster_path=premaster_path,
+        audio_files=rel_audio,
+        discovery_error=err,
+    )
+
+
+def _error_case(node: _DirNode, case_id: str, kind: str, message: str) -> DoorCase:
+    return DoorCase(
+        case_id=case_id,
+        path=node.path,
+        case_kind=kind,
+        stems_dir=None,
+        master_path=None,
+        premaster_path=None,
+        audio_files=(),
+        discovery_error=message,
+    )
+
+
+def _track_case(path: Path, rel: tuple[str, ...], *, top_level: bool) -> DoorCase:
+    return DoorCase(
+        case_id=case_id_for_relpath(PurePath(*rel)),
+        path=path,
+        case_kind="master_file" if top_level else _ALBUM_TRACK_KIND,
+        stems_dir=None,
+        master_path=path,
+        premaster_path=None,
+        audio_files=(path.name,),
+    )
+
+
+def _record_non_audio_dirs(node: _DirNode, result: DiscoveryResult) -> None:
+    """Explicitly account for non-audio subdirectories inside a single bounce/stems folder."""
+    result.ignored_dirs.append(_rel_str(node.rel))
+    for child in node.children:
+        if not child.has_content:
+            _record_non_audio_dirs(child, result)
+
+
+def _emit_cases(node: _DirNode, result: DiscoveryResult, *, is_root: bool) -> None:
+    case_id = _rel_str(node.rel)
+    if node.error is not None:
+        result.cases.append(_error_case(node, case_id, node.error_kind or "unreadable_folder", node.error))
+        return
+    top_level = len(node.rel) == 1
+    if not is_root:
+        mode, cfg_err = _read_case_mode(node)
+        if cfg_err is not None:
+            result.cases.append(_error_case(node, case_id, "config_error", f"Case folder '{case_id}': {cfg_err}"))
+            return
+        if mode in ("stems", "legacy"):
+            nested_content: list[str] = []
+            for child in node.children:
+                if child.has_content:
+                    nested_content.append(_rel_str(child.rel))
+                else:
+                    _record_non_audio_dirs(child, result)
+            case = _bounce_case(node, case_id, explicit_stems=(mode == "stems"))
+            if nested_content:
+                nested_msg = (
+                    f"Case folder '{case_id}' has {CASE_CONFIG_FILENAME} bounce config but also contains "
+                    f"nested audio/error subdirectories {nested_content}; move them out or set '\"mode\": \"tracks\"'"
+                )
+                combined_err = f"{case.discovery_error}; {nested_msg}" if case.discovery_error else nested_msg
+                case = replace(case, discovery_error=combined_err)
+            result.cases.append(case)
+            return
+        if not node.has_content:
+            if top_level or mode == "tracks":
+                result.cases.append(_bounce_case(node, case_id, explicit_stems=False))
+            else:
+                result.ignored_dirs.append(case_id)
+            return
+        has_audio_subdirs = any(c.has_content for c in node.children)
+        if mode == "none" and not has_audio_subdirs and _looks_like_bounce_folder(node.path, node.audio):
+            for child in node.children:
+                _record_non_audio_dirs(child, result)
+            result.cases.append(_bounce_case(node, case_id, explicit_stems=False))
+            return
+    # Interleave files and sub-folders in name order (matches the legacy top-level ordering)
+    items: list[tuple[str, Path | _DirNode]] = [(p.name, p) for p in node.audio]
+    items += [(c.path.name, c) for c in node.children]
+    for _, item in sorted(items, key=lambda kv: kv[0]):
+        if isinstance(item, _DirNode):
+            _emit_cases(item, result, is_root=False)
+        else:
+            result.cases.append(_track_case(item, node.rel + (item.name,), top_level=is_root))
+
+
+def _flag_golden_name_collisions(cases: list[DoorCase]) -> list[DoorCase]:
+    """Fail loudly (never overwrite) when two case_ids map to the same golden on case-insensitive FSs."""
+    groups: dict[str, list[int]] = defaultdict(list)
+    for idx, c in enumerate(cases):
+        groups[golden_filename_for(c.case_id).casefold()].append(idx)
+    out = list(cases)
+    for idxs in groups.values():
+        if len(idxs) < 2:
+            continue
+        for pos, i in enumerate(idxs):
+            others = [cases[j].case_id for k, j in enumerate(idxs) if k != pos]
+            out[i] = replace(
+                cases[i],
+                discovery_error=(
+                    f"Golden file name collision for case '{cases[i].case_id}' with {others} "
+                    "(names differ only by case/normalization); rename one of them"
+                ),
+            )
+    return out
+
+
+def discover(door_dir: Path) -> DiscoveryResult:
+    """Discover every audio case under `door_dir` (recursively) plus all explicitly ignored entries."""
+    result = DiscoveryResult()
+    root_ident = _dir_identity(door_dir)
+    real_dirs = _collect_real_dir_identities(door_dir)
+    root = _build_tree(door_dir, (), result, {root_ident}, real_dirs)
+    if root.error is not None:
+        raise OSError(root.error)
+    _emit_cases(root, result, is_root=True)
+    result.cases = _flag_golden_name_collisions(result.cases)
+    return result
+
+
+def discover_cases(door_dir: Path) -> list[DoorCase]:
+    """Discover all audio cases inside `door_dir` (top-level files, stem packs, and nested album tracks)."""
+    return discover(door_dir).cases
+
+
+def _case_parent_key(case_id: str) -> str:
+    return case_id.rsplit("/", 1)[0] if "/" in case_id else ""
+
+
+def case_matches_filters(case_id: str, filters: list[str] | tuple[str, ...] | None) -> bool:
+    """True when `case_id` matches ANY filter: case-insensitive glob OR case-insensitive substring."""
+    if not filters:
+        return True
+    cid = unicodedata.normalize("NFC", case_id).casefold()
+    for pat in filters:
+        p = unicodedata.normalize("NFC", pat).replace("\\", "/").casefold()
+        if p in cid or fnmatch.fnmatchcase(cid, p):
+            return True
+    return False
+
+
+def select_cases(
+    cases: list[DoorCase],
+    *,
+    filters: list[str] | tuple[str, ...] | None = None,
+    max_per_dir: int | None = None,
+) -> list[DoorCase]:
+    """Apply `--filter` (any match) then `--max-per-dir` (first N per parent folder, sorted order)."""
+    if max_per_dir is not None and (isinstance(max_per_dir, bool) or not isinstance(max_per_dir, int) or max_per_dir < 1):
+        raise ValueError(f"max_per_dir must be an integer >= 1, got {max_per_dir!r}")
+    selected = [c for c in cases if case_matches_filters(c.case_id, filters)]
+    if max_per_dir is None:
+        return selected
+    per_dir: dict[str, int] = defaultdict(int)
+    out: list[DoorCase] = []
+    for c in selected:
+        key = _case_parent_key(c.case_id)
+        if per_dir[key] < max_per_dir:
+            per_dir[key] += 1
+            out.append(c)
+    return out
+
+
+def _load_case_config(case: DoorCase) -> dict[str, Any]:
+    if not case.path.is_dir():
+        return {}
+    cfg_path = case.path / CASE_CONFIG_FILENAME
+    if not cfg_path.exists():
+        return {}
+    raw = _parse_and_validate_case_config(cfg_path)
+    if raw.get("mode") == "tracks" or raw.get("stems") is False:
+        raise ValueError(
+            f"{cfg_path.name}: tracks mode cannot be used as a single bounce case "
+            "(remove per-case keys or the tracks/stems setting)"
+        )
+    return raw
+
+
+def _normalize_codec_encoders(val: Any) -> dict[str, str | None] | list[str] | None:
+    """Canonicalize informational `release_qc.codec_encoders_used` (map codec->encoder, or encoder list)."""
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        out: dict[str, str | None] = {}
+        for k, v in sorted(val.items(), key=lambda kv: str(kv[0])):
+            if v is not None and not isinstance(v, str):
+                raise ValueError(f"release_qc.codec_encoders_used[{k!r}] must be a string or null, got {v!r}")
+            out[str(k)] = v
+        return out
+    if isinstance(val, (list, tuple)):
+        if not all(isinstance(x, str) for x in val):
+            raise ValueError(f"release_qc.codec_encoders_used must be a list of strings, got {val!r}")
+        return sorted(val)
+    raise ValueError(f"release_qc.codec_encoders_used has unsupported type {type(val).__name__}")
 
 
 def extract_golden(
@@ -284,17 +751,30 @@ def extract_golden(
     if isinstance(rel, dict):
         checks_raw = rel.get("checks") or {}
         gates_raw = rel.get("gate_details") or []
+        gate_statuses: dict[str, str] = {}
+        for idx, g in enumerate(gates_raw):
+            if not isinstance(g, dict) or g.get("id") is None or g.get("status") is None:
+                raise ValueError(f"release_qc.gate_details[{idx}] is missing 'id' or 'status': {g!r}")
+            gate_statuses[str(g["id"])] = str(g["status"])
         rel_snap = {
             "passed": bool(rel.get("passed")),
             "core_passed": bool(rel.get("core_passed", rel.get("passed"))),
             "sub_mono_tier": str(rel["sub_mono_tier"]) if rel.get("sub_mono_tier") is not None else None,
             "checks": {str(k): bool(v) for k, v in sorted(checks_raw.items())},
-            "gate_statuses": {
-                str(g["id"]): str(g["status"])
-                for g in gates_raw
-                if isinstance(g, dict) and "id" in g and "status" in g
-            },
+            "gate_statuses": dict(sorted(gate_statuses.items())),
         }
+        if "true_peak_tier" in rel:
+            tpt = rel["true_peak_tier"]
+            if tpt is not None and not isinstance(tpt, str):
+                raise ValueError(f"release_qc.true_peak_tier must be a string or null, got {tpt!r}")
+            rel_snap["true_peak_tier"] = tpt
+        if "codec_encoders_used" in rel:
+            rel_snap["codec_encoders_used"] = _normalize_codec_encoders(rel["codec_encoders_used"])
+        if "codec_encoder_probe_error" in rel:
+            perr = rel["codec_encoder_probe_error"]
+            if perr is not None and not isinstance(perr, str):
+                raise ValueError(f"release_qc.codec_encoder_probe_error must be a string or null, got {perr!r}")
+            rel_snap["codec_encoder_probe_error"] = perr
 
     seams_snap: dict[str, Any] | None = None
     if isinstance(seams, dict):
@@ -343,8 +823,9 @@ def analyze_case(
     check_codecs: bool = False,
 ) -> dict[str, Any]:
     """Run dropcheck's real analysis pipeline on `case` and return its golden snapshot."""
-    if case.case_kind == "empty_folder":
-        raise ValueError(f"Case folder '{case.case_id}' contains no supported audio files")
+    case_err = _case_error(case)
+    if case_err is not None:
+        raise ValueError(case_err)
 
     cfg = _load_case_config(case)
     eff_profile = cfg["profile"] if "profile" in cfg else profile
@@ -468,6 +949,29 @@ def validate_golden_schema(data: Any, *, source: str = "golden") -> dict[str, An
         gates = rel.get("gate_statuses")
         if not isinstance(gates, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in gates.items()):
             raise CorruptGoldenError(f"{source}: release_qc.gate_statuses must be a map of string -> string")
+        if "true_peak_tier" in rel and rel["true_peak_tier"] is not None and not isinstance(rel["true_peak_tier"], str):
+            raise CorruptGoldenError(f"{source}: release_qc.true_peak_tier must be a string or null")
+        if "codec_encoders_used" in rel:
+            enc = rel["codec_encoders_used"]
+            ok_enc = (
+                enc is None
+                or (isinstance(enc, list) and all(isinstance(x, str) for x in enc))
+                or (
+                    isinstance(enc, dict)
+                    and all(isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in enc.items())
+                )
+            )
+            if not ok_enc:
+                raise CorruptGoldenError(
+                    f"{source}: release_qc.codec_encoders_used must be null, a list of strings, "
+                    "or a map of string -> string|null"
+                )
+        if (
+            "codec_encoder_probe_error" in rel
+            and rel["codec_encoder_probe_error"] is not None
+            and not isinstance(rel["codec_encoder_probe_error"], str)
+        ):
+            raise CorruptGoldenError(f"{source}: release_qc.codec_encoder_probe_error must be a string or null")
 
     ebu = data.get("master_ebur128")
     if isinstance(ebu, dict):
@@ -916,6 +1420,38 @@ def compare_snapshots(
                     "current": c_rel.get(bkey),
                     "detail": f"release_qc.{bkey} flipped: {g_rel.get(bkey)!r} -> {c_rel.get(bkey)!r}",
                 })
+        if "true_peak_tier" in g_rel and "true_peak_tier" in c_rel and g_rel["true_peak_tier"] != c_rel["true_peak_tier"]:
+            failures.append({
+                "kind": "severity_flip",
+                "field": "release_qc.true_peak_tier",
+                "golden": g_rel["true_peak_tier"],
+                "current": c_rel["true_peak_tier"],
+                "detail": f"release_qc.true_peak_tier flipped: {g_rel['true_peak_tier']!r} -> {c_rel['true_peak_tier']!r}",
+            })
+        g_probe_err = g_rel.get("codec_encoder_probe_error")
+        c_probe_err = c_rel.get("codec_encoder_probe_error")
+        if c_probe_err is not None:
+            failures.append({
+                "kind": "codec_probe_error",
+                "field": "release_qc.codec_encoder_probe_error",
+                "golden": g_probe_err,
+                "current": c_probe_err,
+                "detail": (
+                    f"release_qc.codec_encoder_probe_error active: {c_probe_err!r} "
+                    f"(golden={g_probe_err!r})"
+                ),
+            })
+        elif g_probe_err is not None:
+            failures.append({
+                "kind": "codec_probe_error",
+                "field": "release_qc.codec_encoder_probe_error",
+                "golden": g_probe_err,
+                "current": None,
+                "detail": (
+                    f"release_qc.codec_encoder_probe_error cleared since golden "
+                    f"({g_probe_err!r} -> None); re-freeze baseline"
+                ),
+            })
         g_checks = g_rel["checks"]
         c_checks = c_rel["checks"]
         for ck in sorted(set(g_checks) | set(c_checks)):
@@ -1042,16 +1578,205 @@ def compare_snapshots(
     return failures
 
 
+def informational_notes(golden: dict[str, Any], current: dict[str, Any]) -> list[dict[str, Any]]:
+    """Non-failing, explicitly reported differences (e.g. which lossy encoders ffmpeg used).
+
+    Encoder availability is environment-dependent (e.g. `libfdk_aac` vs native `aac`), so it is
+    tracked and surfaced instead of failing; any resulting gate/check change still fails loudly via
+    `compare_snapshots`.
+    """
+    notes: list[dict[str, Any]] = []
+    g_rel = golden.get("release_qc")
+    c_rel = current.get("release_qc")
+    if isinstance(g_rel, dict) and isinstance(c_rel, dict):
+        g_has = "codec_encoders_used" in g_rel
+        c_has = "codec_encoders_used" in c_rel
+        g_enc = g_rel.get("codec_encoders_used")
+        c_enc = c_rel.get("codec_encoders_used")
+        if g_has != c_has:
+            notes.append({
+                "kind": "codec_encoders_tracking_changed",
+                "field": "release_qc.codec_encoders_used",
+                "golden": g_enc if g_has else "<not tracked>",
+                "current": c_enc if c_has else "<not tracked>",
+                "detail": (
+                    "release_qc.codec_encoders_used is "
+                    f"{'now tracked' if c_has else 'no longer reported'} "
+                    f"(golden={g_enc if g_has else '<not tracked>'!r}, current={c_enc if c_has else '<not tracked>'!r}); "
+                    "re-freeze to record it"
+                ),
+            })
+        elif g_enc != c_enc:
+            notes.append({
+                "kind": "codec_encoders_changed",
+                "field": "release_qc.codec_encoders_used",
+                "golden": g_enc,
+                "current": c_enc,
+                "detail": f"release_qc.codec_encoders_used changed: {g_enc!r} -> {c_enc!r} (informational)",
+            })
+        g_has_tpt = "true_peak_tier" in g_rel
+        c_has_tpt = "true_peak_tier" in c_rel
+        if g_has_tpt != c_has_tpt:
+            g_tpt = g_rel.get("true_peak_tier")
+            c_tpt = c_rel.get("true_peak_tier")
+            notes.append({
+                "kind": "true_peak_tier_tracking_changed",
+                "field": "release_qc.true_peak_tier",
+                "golden": g_tpt if g_has_tpt else "<not tracked>",
+                "current": c_tpt if c_has_tpt else "<not tracked>",
+                "detail": (
+                    "release_qc.true_peak_tier is "
+                    f"{'now tracked' if c_has_tpt else 'no longer reported'} "
+                    f"(golden={g_tpt if g_has_tpt else '<not tracked>'!r}, "
+                    f"current={c_tpt if c_has_tpt else '<not tracked>'!r}); "
+                    "re-freeze to record it"
+                ),
+            })
+    return notes
+
+
+def _discovery_error_payload(mode: str, door_dir: Path, exc: Exception) -> dict[str, Any]:
+    return {
+        "mode": mode,
+        "door_dir": str(door_dir),
+        "ok": False,
+        "exit_code": 2,
+        "error": f"Cannot scan door directory {door_dir}: {type(exc).__name__}: {exc}",
+        "n_cases": 0,
+        "n_passed": 0,
+        "n_failed": 0,
+        "cases": [],
+    }
+
+
+def _selection_active(filters: list[str] | None, max_per_dir: int | None) -> bool:
+    return bool(filters) or max_per_dir is not None
+
+
+def _selection_payload(
+    discovery: DiscoveryResult,
+    selected: list[DoorCase],
+    filters: list[str] | None,
+    max_per_dir: int | None,
+) -> dict[str, Any]:
+    return {
+        "active": _selection_active(filters, max_per_dir),
+        "filters": list(filters or []),
+        "max_per_dir": max_per_dir,
+        "n_discovered": len(discovery.cases),
+        "n_selected": len(selected),
+        "n_unselected": len(discovery.cases) - len(selected),
+    }
+
+
+def _empty_selection_result(mode: str, door_dir: Path, filters: list[str] | None, max_per_dir: int | None, n_discovered: int) -> dict[str, Any]:
+    return {
+        "mode": mode,
+        "door_dir": str(door_dir),
+        "ok": False,
+        "exit_code": 2,
+        "error": (
+            f"Selection matched zero of {n_discovered} discovered cases "
+            f"(filters={list(filters or [])!r}, max_per_dir={max_per_dir!r})"
+        ),
+        "hint": f"List discoverable case ids with:\n  uv run python scripts/door_check.py list --dir {door_dir}",
+        "n_cases": 0,
+        "n_passed": 0,
+        "n_failed": 0,
+        "cases": [],
+    }
+
+
+def _golden_case_id(gpath: Path) -> str:
+    """Case id recorded inside a golden (falls back to decoding its file name when unreadable)."""
+    try:
+        data = json.loads(gpath.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("case_id"), str) and data["case_id"]:
+            return _nfc(data["case_id"])
+    except (OSError, ValueError):
+        pass
+    return _nfc(_decode_golden_stem(gpath.name[:-5]))
+
+
+def _list_golden_files(goldens_dir: Path) -> list[Path]:
+    if not goldens_dir.is_dir():
+        return []
+    return sorted(
+        p for p in goldens_dir.iterdir()
+        if p.is_file() and p.suffix == ".json" and not p.name.startswith(".")
+    )
+
+
+def run_list(
+    door_dir: Path,
+    *,
+    filters: list[str] | None = None,
+    max_per_dir: int | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Read-only dry run: discover (and select) cases without analysis or writing anything."""
+    try:
+        discovery = discover(door_dir)
+    except OSError as exc:
+        return 2, _discovery_error_payload("list", door_dir, exc)
+    if not discovery.cases:
+        return 2, _empty_dir_result("list", door_dir)
+    selected = select_cases(discovery.cases, filters=filters, max_per_dir=max_per_dir)
+    if not selected:
+        return 2, _empty_selection_result("list", door_dir, filters, max_per_dir, len(discovery.cases))
+
+    results: list[dict[str, Any]] = []
+    n_failed = 0
+    for case in selected:
+        err = _case_error(case)
+        if err is not None:
+            n_failed += 1
+        results.append({
+            "case_id": case.case_id,
+            "case_kind": case.case_kind,
+            "status": "FAIL" if err is not None else "FOUND",
+            "golden_path": golden_path_for(door_dir, case.case_id).relative_to(door_dir).as_posix(),
+            "audio_files": list(case.audio_files),
+            "failures": (
+                [{"kind": "discovery_error", "field": "discovery", "detail": err}] if err is not None else []
+            ),
+        })
+    exit_code = 0 if n_failed == 0 else 1
+    payload: dict[str, Any] = {
+        "mode": "list",
+        "door_dir": str(door_dir),
+        "ok": exit_code == 0,
+        "exit_code": exit_code,
+        "n_cases": len(results),
+        "n_passed": len(results) - n_failed,
+        "n_failed": n_failed,
+        "discovery": discovery.summary(),
+        "ignored_paths": discovery.ignored_paths(),
+        "selection": _selection_payload(discovery, selected, filters, max_per_dir),
+        "cases": results,
+    }
+    return exit_code, payload
+
+
 def run_freeze(
     door_dir: Path,
     *,
     profile: str = "club",
     check_codecs: bool = False,
+    filters: list[str] | None = None,
+    max_per_dir: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Analyze every case in `door_dir` and write golden snapshots under `<door_dir>/.goldens/`."""
-    cases = discover_cases(door_dir)
-    if not cases:
+    """Analyze every (selected) case in `door_dir` and write golden snapshots under `<door_dir>/.goldens/`."""
+    try:
+        discovery = discover(door_dir)
+    except OSError as exc:
+        return 2, _discovery_error_payload("freeze", door_dir, exc)
+    if not discovery.cases:
         return 2, _empty_dir_result("freeze", door_dir)
+    cases = select_cases(discovery.cases, filters=filters, max_per_dir=max_per_dir)
+    if not cases:
+        return 2, _empty_selection_result("freeze", door_dir, filters, max_per_dir, len(discovery.cases))
+    all_golden_names = {_nfc(golden_path_for(door_dir, c.case_id).name) for c in discovery.cases}
+    disc_summary = discovery.summary()
 
     goldens_dir = door_dir / GOLDENS_DIRNAME
     goldens_dir.mkdir(parents=True, exist_ok=True)
@@ -1065,7 +1790,7 @@ def run_freeze(
         try:
             snap = analyze_case(case, profile=profile, check_codecs=check_codecs)
             _atomic_write_json(gpath, snap)
-            written_names.add(gpath.name)
+            written_names.add(_nfc(gpath.name))
             results.append({
                 "case_id": case.case_id,
                 "case_kind": case.case_kind,
@@ -1087,13 +1812,19 @@ def run_freeze(
                 }],
             })
 
-    # Clean up stale golden JSONs only when all discovered cases froze cleanly
+    # Clean up stale golden JSONs only when all selected cases froze cleanly AND discovery had zero
+    # errors (an unreadable/broken/misconfigured subtree hides its tracks from `all_golden_names`,
+    # so unlinking during partial discovery would destroy valid baselines!).
     removed_stale: list[str] = []
-    if n_failed == 0:
-        for existing in sorted(goldens_dir.iterdir(), key=lambda p: p.name):
-            if existing.is_file() and existing.suffix == ".json" and existing.name not in written_names:
-                existing.unlink()
-                removed_stale.append(existing.name)
+    if n_failed == 0 and disc_summary["n_discovery_errors"] == 0:
+        for existing in _list_golden_files(goldens_dir):
+            ex_nfc = _nfc(existing.name)
+            if ex_nfc in written_names or ex_nfc in all_golden_names:
+                continue
+            if not case_matches_filters(_golden_case_id(existing), filters):
+                continue
+            existing.unlink()
+            removed_stale.append(existing.name)
 
     exit_code = 0 if n_failed == 0 else 1
     payload: dict[str, Any] = {
@@ -1108,6 +1839,8 @@ def run_freeze(
         "n_passed": len(results) - n_failed,
         "n_failed": n_failed,
         "removed_stale_goldens": removed_stale,
+        "discovery": disc_summary,
+        "selection": _selection_payload(discovery, cases, filters, max_per_dir),
         "cases": results,
     }
     return exit_code, payload
@@ -1120,27 +1853,43 @@ def run_check(
     check_codecs: bool = False,
     phase_tol_deg: float = DEFAULT_PHASE_TOL_DEG,
     db_tol_db: float = DEFAULT_DB_TOL_DB,
+    filters: list[str] | None = None,
+    max_per_dir: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Re-run analysis on every case in `door_dir` and compare against frozen goldens."""
-    cases = discover_cases(door_dir)
-    goldens_dir = door_dir / GOLDENS_DIRNAME
-    golden_files = (
-        sorted(p for p in goldens_dir.iterdir() if p.is_file() and p.suffix == ".json")
-        if goldens_dir.is_dir()
-        else []
-    )
+    """Re-run analysis on every (selected) case in `door_dir` and compare against frozen goldens.
 
-    if not cases and not golden_files:
+    With `--filter` / `--max-per-dir`, only the selected subset is analyzed. Orphan detection still
+    covers every golden inside the filter scope whose audio case no longer exists anywhere on disk,
+    but never flags goldens of discovered-yet-unselected cases.
+    """
+    try:
+        discovery = discover(door_dir)
+    except OSError as exc:
+        return 2, _discovery_error_payload("check", door_dir, exc)
+    goldens_dir = door_dir / GOLDENS_DIRNAME
+    golden_files = _list_golden_files(goldens_dir)
+    goldens_by_nfc = {_nfc(g.name): g for g in golden_files}
+
+    if not discovery.cases and not golden_files:
         return 2, _empty_dir_result("check", door_dir)
+
+    cases = select_cases(discovery.cases, filters=filters, max_per_dir=max_per_dir)
+    all_golden_names = {_nfc(golden_path_for(door_dir, c.case_id).name) for c in discovery.cases}
+    orphan_goldens = [
+        g for g in golden_files
+        if _nfc(g.name) not in all_golden_names and case_matches_filters(_golden_case_id(g), filters)
+    ]
+    if _selection_active(filters, max_per_dir) and not cases and not orphan_goldens:
+        return 2, _empty_selection_result("check", door_dir, filters, max_per_dir, len(discovery.cases))
 
     results: list[dict[str, Any]] = []
     n_failed = 0
-    seen_golden_names: set[str] = set()
 
     for case in cases:
-        gpath = golden_path_for(door_dir, case.case_id)
-        seen_golden_names.add(gpath.name)
+        expected_gpath = golden_path_for(door_dir, case.case_id)
+        gpath = goldens_by_nfc.get(_nfc(expected_gpath.name), expected_gpath)
         case_failures: list[dict[str, Any]] = []
+        case_notes: list[dict[str, Any]] = []
 
         golden: dict[str, Any] | None = None
         if not gpath.exists():
@@ -1182,6 +1931,7 @@ def run_check(
                     db_tol_db=db_tol_db,
                 )
             )
+            case_notes.extend(informational_notes(golden, current))
 
         passed = len(case_failures) == 0
         if not passed:
@@ -1192,14 +1942,13 @@ def run_check(
             "status": "PASS" if passed else "FAIL",
             "golden_path": gpath.relative_to(door_dir).as_posix(),
             "failures": case_failures,
+            "notes": case_notes,
         })
 
     # Detect orphaned goldens whose audio case disappeared from disk (zero silent fallbacks!)
-    for gpath in golden_files:
-        if gpath.name in seen_golden_names:
-            continue
+    for gpath in orphan_goldens:
         n_failed += 1
-        orphan_case_id = gpath.name[:-5]  # strip ".json"
+        orphan_case_id = _golden_case_id(gpath)
         results.append({
             "case_id": orphan_case_id,
             "case_kind": "missing_audio_case",
@@ -1216,6 +1965,7 @@ def run_check(
         })
 
     exit_code = 0 if n_failed == 0 else 1
+    selected_golden_names = {_nfc(golden_path_for(door_dir, c.case_id).name) for c in cases}
     payload: dict[str, Any] = {
         "mode": "check",
         "door_dir": str(door_dir),
@@ -1231,6 +1981,14 @@ def run_check(
         "n_cases": len(results),
         "n_passed": len(results) - n_failed,
         "n_failed": n_failed,
+        "discovery": discovery.summary(),
+        "selection": {
+            **_selection_payload(discovery, cases, filters, max_per_dir),
+            "n_goldens_not_checked": sum(
+                1 for g in golden_files
+                if _nfc(g.name) in all_golden_names and _nfc(g.name) not in selected_golden_names
+            ),
+        },
         "cases": results,
     }
     return exit_code, payload
@@ -1288,20 +2046,20 @@ def _emit_json_output(payload: dict[str, Any], json_out: Path | None, console: C
     else:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(txt, encoding="utf-8")
-        console.print(f"[dim]Wrote JSON report to {escape(str(json_out))}[/dim]")
+        console.print(Text(f"Wrote JSON report to {json_out}", style="dim"))
 
 
 def _render_human(payload: dict[str, Any], console: Console) -> None:
     if payload.get("error"):
-        msg = f"[bold red]{escape(str(payload['error']))}[/bold red]"
+        msg = Text(str(payload["error"]), style="bold red")
         if payload.get("hint"):
-            msg += f"\n\n{escape(str(payload['hint']))}"
-        console.print(Panel(msg, title="dropcheck door-check"))
+            msg.append(f"\n\n{payload['hint']}")
+        console.print(Panel(msg, title=Text("dropcheck door-check")))
         return
 
     mode = str(payload.get("mode", "check"))
     tbl = Table(
-        title=f"dropcheck door-check ({escape(mode)}) - {escape(str(payload.get('door_dir', '')))}",
+        title=Text(f"dropcheck door-check ({mode}) - {payload.get('door_dir', '')}"),
         show_lines=True,
         expand=True,
     )
@@ -1310,32 +2068,64 @@ def _render_human(payload: dict[str, Any], console: Console) -> None:
     tbl.add_column("Status", no_wrap=True)
     tbl.add_column("Details", ratio=4)
 
-    color_map = {"PASS": "green", "FROZEN": "cyan", "FAIL": "red"}
+    color_map = {"PASS": "green", "FROZEN": "cyan", "FOUND": "cyan", "FAIL": "red"}
     for row in payload.get("cases", []):
         st = str(row.get("status", "FAIL"))
         col = color_map.get(st, "white")
         fails = row.get("failures") or []
+        notes = row.get("notes") or []
         if not fails:
-            detail_str = escape(str(row.get("golden_path", "")))
+            detail_txt = Text(str(row.get("golden_path", "")))
         else:
-            detail_str = "\n".join(
-                escape(f"[{f.get('kind', 'fail')}] {f.get('detail', '')}")
+            detail_txt = Text("\n".join(
+                f"[{f.get('kind', 'fail')}] {f.get('detail', '')}"
                 for f in fails
-            )
+            ))
+        for note in notes:
+            note_text = f"[{note.get('kind', 'note')}] {note.get('detail', '')}"
+            detail_txt.append(f"\n{note_text}", style="dim")
         tbl.add_row(
-            escape(str(row.get("case_id", ""))),
-            escape(str(row.get("case_kind", ""))),
-            f"[bold {col}]{escape(st)}[/bold {col}]",
-            detail_str,
+            Text(str(row.get("case_id", ""))),
+            Text(str(row.get("case_kind", ""))),
+            Text(st, style=f"bold {col}"),
+            detail_txt,
         )
     console.print(tbl)
 
+    disc = payload.get("discovery")
+    if isinstance(disc, dict):
+        ign = disc.get("ignored") or {}
+        kinds = ", ".join(f"{k}={v}" for k, v in (disc.get("case_kinds") or {}).items())
+        n_disc_err = int(disc.get("n_discovery_errors", 0) or 0)
+        disc_parts: list[Any] = [f"Discovery: {disc.get('n_discovered', 0)} cases ({kinds})"]
+        if n_disc_err > 0:
+            disc_parts.append((f" [{n_disc_err} discovery error{'s' if n_disc_err != 1 else ''}]", "bold red"))
+        disc_parts.append(
+            f"; ignored {ign.get('hidden_or_temp', 0)} hidden/temp, {ign.get('non_audio_files', 0)} non-audio files, "
+            f"{ign.get('non_audio_dirs', 0)} non-audio dirs, {ign.get('duplicate_or_looping_dirs', 0)} duplicate/looping dirs"
+        )
+        console.print(Text.assemble(*disc_parts))
+    sel = payload.get("selection")
+    if isinstance(sel, dict) and sel.get("active"):
+        extra = (
+            f"; {sel['n_goldens_not_checked']} goldens of unselected cases not checked"
+            if "n_goldens_not_checked" in sel
+            else ""
+        )
+        console.print(Text(
+            f"Selection: filters={sel.get('filters')} max_per_dir={sel.get('max_per_dir')} -> "
+            f"{sel.get('n_selected', 0)}/{sel.get('n_discovered', 0)} cases selected{extra}"
+        ))
+
     overall_col = "green" if payload.get("ok") else "red"
     overall_lbl = "PASS" if payload.get("ok") else "FAIL"
+    done_word = "found" if mode == "list" else "passed"
     console.print(
-        f"[bold {overall_col}]{overall_lbl}[/bold {overall_col}]  "
-        f"{payload.get('n_passed', 0)}/{payload.get('n_cases', 0)} passed, "
-        f"{payload.get('n_failed', 0)} failed"
+        Text.assemble(
+            (overall_lbl, f"bold {overall_col}"),
+            f"  {payload.get('n_passed', 0)}/{payload.get('n_cases', 0)} {done_word}, "
+            f"{payload.get('n_failed', 0)} failed",
+        )
     )
 
 
@@ -1350,9 +2140,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "mode",
         nargs="?",
-        choices=("check", "freeze"),
+        choices=("check", "freeze", "list"),
         default=None,
-        help="Mode: 'check' (default) verifies against frozen goldens; 'freeze' writes goldens.",
+        help=(
+            "Mode: 'check' (default) verifies against frozen goldens; 'freeze' writes goldens; "
+            "'list' is a read-only dry run that only discovers cases (no analysis, no writes)."
+        ),
     )
     parser.add_argument(
         "--freeze",
@@ -1396,6 +2189,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_DB_TOL_DB,
         help=f"Maximum loudness / ho80 drift in dB (default: {DEFAULT_DB_TOL_DB}).",
     )
+    parser.add_argument(
+        "--filter",
+        dest="filters",
+        action="append",
+        default=None,
+        metavar="PATTERN",
+        help=(
+            "Only process cases whose case_id (POSIX relative path) matches PATTERN as a "
+            "case-insensitive glob or substring. Repeatable (any match selects)."
+        ),
+    )
+    parser.add_argument(
+        "--max-per-dir",
+        dest="max_per_dir",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Only process the first N cases (sorted) in each folder, for quick sampling of large discographies.",
+    )
     return parser
 
 
@@ -1403,8 +2215,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.mode == "check" and args.freeze:
-        parser.error("Cannot specify both 'check' and '--freeze'")
+    if args.mode in ("check", "list") and args.freeze:
+        parser.error(f"Cannot specify both '{args.mode}' and '--freeze'")
 
     if args.codecs and args.profile != "distrokid":
         parser.error("--codecs requires --profile distrokid (club WAVs are lossless and skip codec checks)")
@@ -1413,8 +2225,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--phase-tol must be a finite number >= 0")
     if not math.isfinite(args.db_tol) or args.db_tol < 0.0:
         parser.error("--db-tol must be a finite number >= 0")
+    if args.max_per_dir is not None and args.max_per_dir < 1:
+        parser.error("--max-per-dir must be an integer >= 1")
+    filters = list(args.filters) if args.filters else None
+    if filters is not None and any(not f.strip() for f in filters):
+        parser.error("--filter PATTERN must be a non-empty string")
 
-    mode = "freeze" if (args.freeze or args.mode == "freeze") else "check"
+    if args.freeze or args.mode == "freeze":
+        mode = "freeze"
+    elif args.mode == "list":
+        mode = "list"
+    else:
+        mode = "check"
     door_dir = args.door_dir.expanduser()
     json_to_stdout = args.json_out is not None and str(args.json_out) == "-"
     console = Console()
@@ -1431,7 +2253,11 @@ def main(argv: list[str] | None = None) -> int:
             door_dir,
             profile=args.profile,
             check_codecs=bool(args.codecs),
+            filters=filters,
+            max_per_dir=args.max_per_dir,
         )
+    elif mode == "list":
+        code, payload = run_list(door_dir, filters=filters, max_per_dir=args.max_per_dir)
     else:
         code, payload = run_check(
             door_dir,
@@ -1439,6 +2265,8 @@ def main(argv: list[str] | None = None) -> int:
             check_codecs=bool(args.codecs),
             phase_tol_deg=float(args.phase_tol),
             db_tol_db=float(args.db_tol),
+            filters=filters,
+            max_per_dir=args.max_per_dir,
         )
 
     if not json_to_stdout:

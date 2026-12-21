@@ -27,11 +27,21 @@ Hard-won, empirically verified DSP principles behind `dropcheck`—applicable to
   - **Wild / distorted focal lead:** keep background arps/pads softer, wider, and band-limited so two elements never fight on the same spotlight axis.
 
 ## 5. Streaming (`-1.0 dBTP`) vs. Club WAV (`-0.5 dBTP`) Headroom Guidelines
-- `-1.0 dBTP` and `-0.5 dBTP` are **mastering engineering headroom guidelines**, not official distributor or CDJ upload rejection rules.
-- Lossless Club WAVs at `-0.5 dBTP` leave comfortable reconstruction headroom for Pioneer CDJ / club DACs — but lossy psychoacoustic encoders (**AAC 256k** on Apple Music / YouTube / Spotify Web, **Ogg Vorbis 160k/320k** on Spotify Desktop / Mobile, and **Opus 160k** on YouTube) routinely add **`+0.8 to +1.7 dB`** of inter-sample peak overshoot on dense electronic drops!
-- Export **two dedicated masters** from the exact same verified mix when you want zero codec clipping on streaming AND full punch in the club:
+- `-1.0 dBTP` and `-0.5 dBTP` are **mastering engineering headroom guidelines**, not official distributor or CDJ upload rejection rules. Many commercial masters peak at `-0.1 to -0.3 dBTP` with zero digital clips.
+- Lossless Club WAVs at `-0.5 dBTP` leave comfortable reconstruction headroom for Pioneer CDJ / club DACs — while lossy psychoacoustic encoders (**AAC 256k** via `aac_at`/`libfdk_aac` on Apple Music / YouTube / Spotify Web, **Ogg Vorbis 160k** via `libvorbis` on Spotify Desktop / Mobile, and **Opus 160k** via `libopus` on YouTube) routinely add **`+0.3 to +1.5 dB`** of inter-sample peak overshoot on dense electronic drops (calibrated on commercial `-0.1 to -0.3 dBTP` masters reaching up to `+1.4 dBTP` post-encode).
+- `dropcheck release` separates **mastering headroom guidelines (`WARN`)** from **hard technical defects (`FAIL`)** — overall `passed` only fails on hard defects:
+  - **Source True Peak (`true_peak_within_ceiling`):**
+    - `PASS`: `<= -1.0 dBTP` (streaming) / `<= -0.5 dBTP` (club), with `+0.05 dB` meter rounding tolerance.
+    - `WARN`: above the headroom guideline up to `0.0 dBTP` — fine for playback, minor lossy inter-sample overshoot risk.
+    - `FAIL`: `> 0.0 dBTP` — real inter-sample clipping on DACs and lossy encoders.
+  - **Lossy Codec Round-Trips (`aac_256k`, `vorbis_160k`, `opus_160k`):**
+    - `PASS`: post-decode True Peak `<= 0.0 dBTP`.
+    - `WARN`: `0.0 < TP <= +1.5 dBTP` — mild lossy inter-sample overshoot typical of `-0.1 to -0.3 dBTP` commercial masters (pull ceiling toward `-1.0 dBTP` to eliminate).
+    - `FAIL`: `> +1.5 dBTP` — heavy post-encode clipping risk.
+- **Transparent AAC encoder selection (zero silent fallbacks):** For `aac_256k`, `dropcheck` dynamically selects the best non-experimental encoder from `ffmpeg -encoders` in order **`aac_at`** (Apple CoreAudio on macOS) → **`libfdk_aac`** (Fraunhofer FDK) → FFmpeg native **`aac -aac_coder fast -aac_tns 0`** (avoiding FFmpeg native `aac`'s default `twoloop` + TNS transient blowup artifact). The exact encoder used is recorded in `release_qc["codec_encoders_used"]`, displayed in gate details, and reported by `dropcheck doctor`.
+- Export **two dedicated masters** from the exact same verified mix when you want zero codec overshoot on streaming AND full punch in the club:
   - **Club / DJ WAV:** `TP <= -0.5 dBTP` (`dropcheck release master.wav --target club`)
-  - **Streaming Master WAV:** `TP <= -1.0..-1.2 dBTP` (`dropcheck release master.wav --target distrokid` — verifies real AAC 256k, Ogg Vorbis 160k, and Opus 160k round-trip peaks stay `<= 0.0 dBTP`).
+  - **Streaming Master WAV:** `TP <= -1.0..-1.2 dBTP` (`dropcheck release master.wav --target distrokid` — verifies real AAC 256k, Ogg Vorbis 160k, and Opus 160k round-trip peaks).
 
 ## 6. Never Trust Sighted or Unmatched A/Bs
 - Even `+0.4 dB` louder sounds "punchier and clearer" to human ears, and seeing the commercial artist's name biases every judgment.

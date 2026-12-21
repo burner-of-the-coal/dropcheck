@@ -138,7 +138,9 @@ def test_chirping_kick_and_fix_nudge_self_consistency():
     diag = analyze_kb_phase(k, b, bpm=142.0, sr=SR, f0_hz=49.0, track_per_beat_f0=False)
     assert diag.beats_analyzed >= 10
     assert abs(diag.handoff_phase_signed_deg - 65.0) < 3.0
-    assert diag.status == "FAIL"
+    # 65 deg with equal-ish levels still sums constructively over 80 ms -> alignment WARN, not a cancellation FAIL
+    assert diag.handoff_cancel_80ms_db > 0.0
+    assert diag.status == "WARN"
 
     # Apply the exact recommended fix_nudge_ms (delay bass by positive ms) and verify phase locks to ~0 deg!
     nudge_smp = int(round(diag.fix_nudge_ms * 1e-3 * SR))
@@ -235,3 +237,123 @@ def test_rolling16_comb_immune_auto_key_detection():
     assert diag.key_detected is True
     assert diag.primary_note == "G1"
     assert abs(diag.primary_f0_hz - 49.0) < 1.2
+
+
+def _synth_gliding_kick_beats(
+    phi_deg: float,
+    bpm: float = 142.0,
+    n_beats: int = 16,
+    f_hi: float = 55.0,
+    f_lo: float = 49.0,
+    t_a: float = 0.105,
+    t_b: float = 0.160,
+    bass_side: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Kick tail whose pitch glides `f_hi -> f_lo` across `[t_a, t_b]` (i.e. across the rolling-16th handoff).
+
+    The bass (G1 = `f_lo`) starts at the handoff `q = spb / 4` phase-locked to the kick's *instantaneous* phase
+    at `q` plus `phi_deg`. Because the kick keeps gliding after `q`, the f0-locked boundary angle drifts far
+    from `phi_deg` while the real 80 ms sum can stay constructive. `bass_side` adds a quadrature Side component
+    to the bass (stereo-sub defect).
+    """
+    spb = 60.0 * SR / bpm
+    n = int(round((n_beats + 1) * spb))
+    k = np.zeros(n, dtype=np.float64)
+    b_mid = np.zeros(n, dtype=np.float64)
+    b_side = np.zeros(n, dtype=np.float64)
+    q = int(round(spb / 4.0))
+    spb_i = int(round(spb))
+    t = np.arange(spb_i, dtype=np.float64) / SR
+    f_inst = np.where(t < t_a, f_hi, np.where(t < t_b, f_hi + (f_lo - f_hi) * (t - t_a) / (t_b - t_a), f_lo))
+    ph_k = 2.0 * math.pi * np.cumsum(f_inst) / SR
+    click = 0.6 * np.exp(-t / 0.0015) * np.sin(2.0 * math.pi * 3500.0 * t)
+    env_k = np.where(t < 0.26, np.exp(-np.maximum(0.0, t - 0.08) / 0.09), 0.0)
+    k_beat = click + 0.55 * env_k * np.cos(ph_k)
+    env_b = np.zeros(spb_i, dtype=np.float64)
+    ramp = int(0.006 * SR)
+    env_b[q:] = 1.0
+    env_b[q:q + ramp] = np.linspace(0.0, 1.0, ramp)
+    env_b[-ramp:] = np.linspace(1.0, 0.0, ramp)
+    arg = 2.0 * math.pi * f_lo * (t - t[q]) + ph_k[q] + math.radians(phi_deg)
+    bm_beat = 0.45 * env_b * np.cos(arg)
+    bs_beat = 0.45 * bass_side * env_b * np.sin(arg)
+    for bi in range(n_beats):
+        s0 = int(round(bi * spb))
+        e = min(n, s0 + spb_i)
+        k[s0:e] += k_beat[:e - s0]
+        b_mid[s0:e] += bm_beat[:e - s0]
+        b_side[s0:e] += bs_beat[:e - s0]
+    return np.column_stack([k, k]), np.column_stack([b_mid + b_side, b_mid - b_side])
+
+
+def test_gliding_kick_constructive_large_angle_is_warn_not_fail():
+    # Planted psytrance case: kick tail glides 55 -> 49 Hz across 105-160 ms, so the 49 Hz-locked boundary angle
+    # reads ~-58 deg, yet the measured 80 ms handoff sums constructively (+dB). That is an alignment check (WARN,
+    # matching prescriptions.py), not a cancellation defect (FAIL).
+    k, b = _synth_gliding_kick_beats(phi_deg=-15.0)
+    d = analyze_kb_phase(k, b, bpm=142.0, sr=SR, f0_hz=49.0, track_per_beat_f0=False)
+    assert d.beats_analyzed >= 14
+    assert d.handoff_phase_deg > 45.0
+    assert d.handoff_cancel_80ms_db > 0.5
+    assert d.sub_stereo["side_to_mid_db"] is None or d.sub_stereo["side_to_mid_db"] <= -30.0
+    assert d.status == "WARN"
+
+
+def test_gliding_kick_destructive_pair_still_fails():
+    # Same glide but bass rotated so the 80 ms handoff genuinely cancels (both moderate -0.8 dB and deep -6.6 dB):
+    # both must stay FAIL (even a small negative cancellation with >35 deg phase is a real defect).
+    for phi_deg, max_cancel in ((-60.0, -0.5), (-120.0, -3.0)):
+        k, b = _synth_gliding_kick_beats(phi_deg=phi_deg)
+        d = analyze_kb_phase(k, b, bpm=142.0, sr=SR, f0_hz=49.0, track_per_beat_f0=False)
+        assert d.beats_analyzed >= 14
+        assert d.handoff_phase_deg > 90.0
+        assert d.handoff_cancel_80ms_db < max_cancel
+        assert d.status == "FAIL"
+
+
+def test_gliding_kick_constructive_but_stereo_sub_still_fails():
+    # Constructive large-angle handoff does NOT excuse a stereo sub (Side/Mid > -30 dB): stays FAIL.
+    k, b = _synth_gliding_kick_beats(phi_deg=-15.0, bass_side=0.5)
+    d = analyze_kb_phase(k, b, bpm=142.0, sr=SR, f0_hz=49.0, track_per_beat_f0=False)
+    assert d.handoff_phase_deg > 45.0
+    assert d.handoff_cancel_80ms_db > 0.0
+    assert d.sub_stereo["side_to_mid_db"] is not None and d.sub_stereo["side_to_mid_db"] > -30.0
+    assert d.status == "FAIL"
+
+
+def _rolling16_saw_bass(f0: float, bpm: float = 142.0, n_beats: int = 12, style: str = "rolling_16th") -> np.ndarray:
+    """Clean phase-retriggered 5-harmonic saw bass (rolling 16ths N1..N3, or one offbeat-8th note per beat)."""
+    spb = 60.0 * SR / bpm
+    t16 = spb / 4.0
+    b = np.zeros(int(round((n_beats + 1) * spb)), dtype=np.float64)
+    notes = ((1, 1), (2, 1), (3, 1)) if style == "rolling_16th" else ((2, 2),)
+    for bi in range(n_beats):
+        s0 = int(round(bi * spb))
+        for ni, ln in notes:
+            ns = s0 + int(round(ni * t16))
+            nl = int(round(ln * t16))
+            tb = np.arange(nl, dtype=np.float64) / SR
+            y = sum((((-1) ** (h + 1)) / h) * np.sin(2.0 * math.pi * h * f0 * tb) for h in range(1, 6))
+            y[-240:] *= np.linspace(1.0, 0.0, 240)
+            b[ns:ns + nl] += 0.4 * y
+    return b
+
+
+def test_wls_f0_one_cent_micro_refinement_is_not_quantized_to_5_cent_lattice():
+    # The coarse+fine WLS search lives on a 5-cent lattice (30 Hz * 2^(k/240)), whose worst case is 2.5 cents
+    # (~0.07 Hz at G1). The 1-cent micro-refinement must lock every detuning in 48.90..49.10 Hz within 0.025 Hz
+    # (<= ~0.9 cent) for both the rolling-16th and the beat-synchronous estimators; exact G1 within 0.05 Hz.
+    from dropcheck.core.beatgrid import estimate_beat_f0_hz, estimate_rolling16_f0_hz
+
+    worst_r16 = 0.0
+    worst_beat = 0.0
+    for f0 in np.arange(48.90, 49.1001, 0.01):
+        r = estimate_rolling16_f0_hz(_rolling16_saw_bass(float(f0)), bpm=142.0, sr=SR)
+        o = estimate_beat_f0_hz(_rolling16_saw_bass(float(f0), style="offbeat_8th"), bpm=142.0, sr=SR, handoff_frac=0.5)
+        assert r is not None and o is not None
+        worst_r16 = max(worst_r16, abs(r - f0))
+        worst_beat = max(worst_beat, abs(o - f0))
+    assert worst_r16 < 0.025, worst_r16
+    assert worst_beat < 0.025, worst_beat
+    g1 = estimate_rolling16_f0_hz(_rolling16_saw_bass(49.0), bpm=142.0, sr=SR)
+    assert g1 is not None and abs(g1 - 49.0) < 0.05

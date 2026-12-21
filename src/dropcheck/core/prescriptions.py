@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass
 
+from dropcheck.core.master_qc import CODEC_TP_WARN_MAX_DBTP, codec_tp_tier, true_peak_tier
+
 
 @dataclass(frozen=True)
 class Prescription:
@@ -562,26 +564,47 @@ def generate_prescriptions(audit: dict) -> list[dict[str, str]]:
             ))
 
     # 5. Master True Peak / Release Guideline, Codec Clipping & Seams
+    # Tiers come from master_qc (single source): guideline miss (ceiling < TP <= 0.0 dBTP) = WARN,
+    # real inter-sample clipping (TP > 0.0 dBTP) = CRITICAL; codec round-trip (0, +1.5] = WARN, > +1.5 = CRITICAL.
     ebu = audit.get("master_ebur128")
     profile = audit.get("profile", "club")
     tp_lim = -1.0 if profile == "distrokid" else -0.5
     if isinstance(ebu, dict) and ebu.get("true_peak_db") is not None:
         tp = ebu["true_peak_db"]
-        if tp > tp_lim + 0.05:
+        tp_tier = true_peak_tier(tp, tp_lim)
+        if tp_tier != "pass":
             profile_lbl = "Streaming (-1.0 dBTP guideline)" if profile == "distrokid" else "Club / DJ WAV (-0.5 dBTP guideline)"
-            items.append(Prescription(
-                severity="CRITICAL" if tp > 0.0 else "WARN",
-                category="true_peak",
-                target="Master Ceiling Guideline",
-                measurement=f"True Peak = {tp:+.2f} dBTP (engineering guideline <= {tp_lim:.1f} dBTP for {profile_lbl})",
-                action=f"Enable 4x oversampling + True Peak limiting on your master limiter and pull the output ceiling to {tp_lim:.1f} dBTP.",
-                title=f"Master peaks exceed the {tp_lim:.1f} dBTP engineering ceiling",
-                plain_english=(
-                    f"Your True Peak hits {tp:+.2f} dBTP, above the recommended {tp_lim:.1f} dBTP headroom guideline "
-                    f"(not a distributor/CDJ upload rejection rule, but leaving headroom prevents DAC and lossy codec inter-sample clipping). "
-                    f"Turn on True Peak mode on your master limiter and set the ceiling to {tp_lim:.1f} dB."
-                ),
-            ))
+            measurement = f"True Peak = {tp:+.2f} dBTP (engineering guideline <= {tp_lim:.1f} dBTP for {profile_lbl})"
+            if tp_tier == "fail":
+                items.append(Prescription(
+                    severity="CRITICAL",
+                    category="true_peak",
+                    target="Master Ceiling Guideline",
+                    measurement=measurement,
+                    action=f"Enable 4x oversampling + True Peak limiting on your master limiter and pull the output ceiling to {tp_lim:.1f} dBTP.",
+                    title="Master inter-sample peaks exceed 0.0 dBTP (real clipping)",
+                    plain_english=(
+                        f"Your True Peak hits {tp:+.2f} dBTP: reconstructed peaks go above 0.0 dBTP, so DACs and lossy "
+                        f"encoders will clip. Turn on True Peak mode on your master limiter and set the ceiling to {tp_lim:.1f} dB."
+                    ),
+                ))
+            else:
+                items.append(Prescription(
+                    severity="WARN",
+                    category="true_peak",
+                    target="Master Ceiling Guideline",
+                    measurement=measurement,
+                    action=(
+                        f"Optional: pull the True Peak limiter ceiling toward {tp_lim:.1f} dBTP to leave headroom for "
+                        f"{'lossy encoders' if profile == 'distrokid' else 'CDJ/DAC reconstruction'}."
+                    ),
+                    title=f"Master peaks sit above the {tp_lim:.1f} dBTP headroom guideline (no clipping)",
+                    plain_english=(
+                        f"Your True Peak is {tp:+.2f} dBTP: above the recommended {tp_lim:.1f} dBTP headroom guideline but "
+                        f"not over 0.0 dBTP, so it is fine for playback (many commercial masters sit here). It is not a "
+                        f"distributor/CDJ rejection rule; the only risk is a small inter-sample overshoot after lossy encoding."
+                    ),
+                ))
 
     rel = audit.get("release_qc")
     if isinstance(rel, dict):
@@ -596,25 +619,45 @@ def generate_prescriptions(audit: dict) -> list[dict[str, str]]:
                 plain_english=f"Your exported file has {rel['clipped_samples']} samples hitting 0.0 dBFS. Pull your limiter ceiling down to -1.0 dBTP (streaming) or -0.5 dBTP (club) and bounce again.",
             ))
         codecs = rel.get("codec_roundtrip_tp_dbtp") or {}
+        enc_used = rel.get("codec_encoders_used") or {}
+
+        def _enc_sfx(key: str) -> str:
+            return f" via {enc_used[key]}" if enc_used.get(key) else ""
+
         codec_labels = (
-            ("AAC 256k (Apple/YouTube/Spotify Web)", codecs.get("aac_256k")),
-            ("Ogg Vorbis 160k (Spotify Desktop/Mobile)", codecs.get("vorbis_160k")),
-            ("Opus 160k (YouTube)", codecs.get("opus_160k")),
+            ("AAC 256k (Apple/YouTube/Spotify Web)", "aac_256k"),
+            ("Ogg Vorbis 160k (Spotify Desktop/Mobile)", "vorbis_160k"),
+            ("Opus 160k (YouTube)", "opus_160k"),
         )
-        hot_codecs = [
-            f"{lbl} ({val:+.2f} dBTP)"
-            for lbl, val in codec_labels
-            if val is not None and val > 0.0
-        ]
-        if hot_codecs and profile == "distrokid":
+        hot_by_tier: dict[str, list[str]] = {"warn": [], "fail": []}
+        for lbl, key in codec_labels:
+            val = codecs.get(key)
+            if val is None:
+                continue
+            c_tier = codec_tp_tier(val)
+            if c_tier in hot_by_tier:
+                hot_by_tier[c_tier].append(f"{lbl}{_enc_sfx(key)} ({val:+.2f} dBTP)")
+        if hot_by_tier["fail"] and profile == "distrokid":
+            hot = hot_by_tier["fail"]
             items.append(Prescription(
                 severity="CRITICAL",
                 category="codec_clip",
                 target="Lossy Streaming Codecs",
-                measurement="Post-encode True Peak exceeded 0.0 dBTP: " + ", ".join(hot_codecs),
-                action="Lower master True Peak ceiling to -1.2..-1.5 dBTP for your streaming master so lossy transcoding stays below 0.0 dBTP.",
-                title="Lossy streaming transcode pushes peaks past 0.0 dBTP",
-                plain_english=f"Real lossy codec round-trips push inter-sample peaks past 0 dBTP ({', '.join(hot_codecs)}). Export a dedicated streaming master with your True Peak limiter ceiling around -1.2 dBTP.",
+                measurement=f"Post-encode True Peak exceeded +{CODEC_TP_WARN_MAX_DBTP:.1f} dBTP: " + ", ".join(hot),
+                action="Lower master True Peak ceiling to -1.0..-1.5 dBTP for your streaming master so lossy transcoding stays below 0.0 dBTP.",
+                title=f"Lossy streaming transcode clips heavily (more than +{CODEC_TP_WARN_MAX_DBTP:.1f} dBTP)",
+                plain_english=f"Real lossy codec round-trips push inter-sample peaks well past 0 dBTP ({', '.join(hot)}). Export a dedicated streaming master with your True Peak limiter ceiling around -1.0 to -1.5 dBTP.",
+            ))
+        if hot_by_tier["warn"] and profile == "distrokid":
+            mild = hot_by_tier["warn"]
+            items.append(Prescription(
+                severity="WARN",
+                category="codec_clip",
+                target="Lossy Streaming Codecs",
+                measurement=f"Post-encode True Peak in (0.0, +{CODEC_TP_WARN_MAX_DBTP:.1f}] dBTP: " + ", ".join(mild),
+                action="Optional: pull the master True Peak ceiling toward -1.0 dBTP to eliminate the mild lossy overshoot.",
+                title=f"Mild lossy-codec peak overshoot (up to +{CODEC_TP_WARN_MAX_DBTP:.1f} dBTP)",
+                plain_english=f"Lossy round-trips overshoot 0 dBTP slightly ({', '.join(mild)}), which is typical of commercial masters peaking around -0.1 to -0.3 dBTP. Pulling your limiter ceiling toward -1.0 dBTP removes it.",
             ))
         sub_rel = rel.get("sub_stereo_20_100") or rel.get("sub_stereo_20_150") or {}
         sm_rel = sub_rel.get("side_to_mid_db")

@@ -24,6 +24,7 @@ from dropcheck.core.master_qc import (
     apply_codec_results,
     check_release_readiness,
     detect_boundary_seams,
+    encoder_choices_from_used,
     measure_limiter_gr,
     run_streaming_codec_checks,
 )
@@ -130,6 +131,14 @@ def run_kb_check(
     k_lr, b_lr = k_lr[:n], b_lr[:n]
 
     win_info: dict = {"mode": "full_clip", "start_s": round(start_s or 0.0, 3), "dur_s": round(n / float(sr), 3)}
+    if drop_bar is not None:
+        win_info = {
+            "mode": "explicit_bar",
+            "drop_bar": int(drop_bar),
+            "drop_bars": int(drop_bars),
+            "start_s": round(start_s or 0.0, 3),
+            "dur_s": round(n / float(sr), 3),
+        }
     if start_s is None and n > bars_length_samples(drop_bars + 4, bpm=bpm, sr=sr):
         _step(progress_cb, 42, "Locating loudest drop window...")
         s0, s1, lv = find_active_drop_window(k_lr + b_lr, bpm=bpm, sr=sr, n_bars=drop_bars)
@@ -326,6 +335,8 @@ def run_quick_master_check(
         label_by_key = {key: label for key, _, _, _, label in STREAMING_CODECS}
         done_count = 0
 
+        probed_encoders = encoder_choices_from_used(rel.get("codec_encoders_used"))
+
         def _on_codec(key: str, tp: float | None, latest_tps: dict[str, float | None]) -> None:
             nonlocal done_count
             done_count += 1
@@ -335,14 +346,19 @@ def run_quick_master_check(
             report["prescriptions"] = generate_prescriptions(report)
             pct = 62 + int(36 * (done_count / max(total_c, 1)))
             lbl = label_by_key.get(key, key)
-            tp_txt = f"{tp:+.2f} dBTP" if tp is not None else "unavailable"
+            enc_name = (rel.get("codec_encoders_used") or {}).get(key)
+            tp_txt = (
+                f"{tp:+.2f} dBTP"
+                if tp is not None
+                else (f"{enc_name} encode failed" if enc_name else "unavailable")
+            )
             if remaining:
                 _step(progress_cb, pct, f"{lbl}: {tp_txt} ({done_count}/{total_c} codecs done)...")
                 partial_cb(dict(report))
             else:
                 _step(progress_cb, 98, f"All {total_c} streaming codec checks finished.")
 
-        final_tps = run_streaming_codec_checks(p, on_codec_done=_on_codec)
+        final_tps = run_streaming_codec_checks(p, on_codec_done=_on_codec, encoders=probed_encoders)
         report["release_qc"] = apply_codec_results(rel, final_tps, pending_keys=set(), run_codecs=True)
         report["prescriptions"] = generate_prescriptions(report)
 

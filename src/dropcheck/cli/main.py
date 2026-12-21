@@ -478,36 +478,63 @@ def release(
         return
     e = res["ebur128"]
     c = res["codec_roundtrip_tp_dbtp"]
+    enc_used = res.get("codec_encoders_used") or {}
     sn = res["streaming_normalization"]
     sub100 = res.get("sub_stereo_20_100") or {}
-    badge = "[bold green]PASS[/bold green]" if res["passed"] else "[bold red]FAIL[/bold red]"
+    gate_details = res.get("gate_details") or []
+    gate_by_id = {g["id"]: g for g in gate_details if "id" in g}
+    has_warn = any(g.get("status") == "warn" for g in gate_details)
+    if not res["passed"]:
+        overall_badge = ("FAIL", "bold red")
+    elif has_warn:
+        overall_badge = ("PASS (with guideline warnings)", "bold yellow")
+    else:
+        overall_badge = ("PASS", "bold green")
     target_lbl = "STREAMING" if target == "distrokid" else "CLUB WAV"
     if target == "club":
-        codec_line = "Lossy Round-Trip TP: [dim]skipped (club lossless WAV)[/dim]"
+        codec_parts: tuple = ("Lossy Round-Trip TP: ", ("skipped (club lossless WAV)", "dim"))
     elif no_codecs:
-        codec_line = "Lossy Round-Trip TP: [dim]skipped (--no-codecs)[/dim]"
+        codec_parts = ("Lossy Round-Trip TP: ", ("skipped (--no-codecs)", "dim"))
     else:
-        def _fmt_tp(v: float | None) -> str:
-            return f"{v:+.2f} dBTP" if v is not None else "unavailable"
+        def _fmt_tp(key: str, v: float | None) -> str:
+            enc = enc_used.get(key)
+            enc_txt = f" [{enc}]" if enc else ""
+            return f"{v:+.2f} dBTP{enc_txt}" if v is not None else "unavailable"
 
-        codec_line = (
-            f"Lossy Round-Trip TP: AAC 256k = {_fmt_tp(c.get('aac_256k'))}  |  "
-            f"Vorbis 160k = {_fmt_tp(c.get('vorbis_160k'))}  |  "
-            f"Opus 160k = {_fmt_tp(c.get('opus_160k'))}"
+        codec_parts = (
+            f"Lossy Round-Trip TP: AAC 256k = {_fmt_tp('aac_256k', c.get('aac_256k'))}  |  "
+            f"Vorbis 160k = {_fmt_tp('vorbis_160k', c.get('vorbis_160k'))}  |  "
+            f"Opus 160k = {_fmt_tp('opus_160k', c.get('opus_160k'))}",
         )
     console.print(Panel(
-        f"Overall ({target_lbl}): {badge}\n"
-        f"EBU R128: I = {e['lufs']:.2f} LUFS  |  TP = {e['true_peak_db']:+.2f} dBTP (guideline <= {res['tp_ceiling_dbtp']:.1f})  |  LRA = {e['lra']:.1f} LU\n"
-        f"{codec_line}\n"
-        f"Streaming Norm Estimate: Spotify {sn['spotify_gain_db']:+.1f} dB  |  Apple {sn['apple_music_gain_db']:+.1f} dB  |  YouTube {sn['youtube_gain_db']:+.1f} dB\n"
-        f"Clipped Samples: {res['clipped_samples']}  |  20-100 Hz Mono Loss: {sub100.get('mono_loss_db')} dB (S/M {sub100.get('side_to_mid_db')} dB)  |  Ending: {(res.get('outro_exit') or {}).get('reason', '-')}",
-        title=f"Release QC — {master.name}",
+        Text.assemble(
+            f"Overall ({target_lbl}): ",
+            overall_badge,
+            "\n",
+            f"EBU R128: I = {e['lufs']:.2f} LUFS  |  TP = {e['true_peak_db']:+.2f} dBTP (guideline <= {res['tp_ceiling_dbtp']:.1f})  |  LRA = {e['lra']:.1f} LU\n",
+            *codec_parts,
+            "\n",
+            f"Streaming Norm Estimate: Spotify {sn['spotify_gain_db']:+.1f} dB  |  Apple {sn['apple_music_gain_db']:+.1f} dB  |  YouTube {sn['youtube_gain_db']:+.1f} dB\n",
+            f"Clipped Samples: {res['clipped_samples']}  |  20-100 Hz Mono Loss: {sub100.get('mono_loss_db')} dB (S/M {sub100.get('side_to_mid_db')} dB)  |  Ending: {(res.get('outro_exit') or {}).get('reason', '-')}",
+        ),
+        title=Text(f"Release QC — {master.name}"),
     ))
     tbl = Table(title="Release Gates")
-    tbl.add_column("Gate")
-    tbl.add_column("Result")
+    tbl.add_column("Gate", no_wrap=True)
+    tbl.add_column("Result", no_wrap=True)
+    tbl.add_column("Detail")
+    status_style = {
+        "pass": ("PASS", "green"),
+        "warn": ("WARN", "yellow"),
+        "fail": ("FAIL", "red"),
+        "info": ("INFO", "dim"),
+        "pending": ("TESTING", "cyan"),
+    }
     for k, ok in res["checks"].items():
-        tbl.add_row(k, "[green]PASS[/green]" if ok else "[red]FAIL[/red]")
+        g = gate_by_id.get(k)
+        st = (g.get("status") if g else None) or ("pass" if ok else "fail")
+        lbl, style = status_style.get(st, ("PASS", "green") if ok else ("FAIL", "red"))
+        tbl.add_row(Text(k), Text(lbl, style=style), Text(str(g.get("detail") or "") if g else ""))
     console.print(tbl)
     _emit_json(res, json_out)
 

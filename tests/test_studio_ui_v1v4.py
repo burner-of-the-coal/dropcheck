@@ -491,3 +491,106 @@ def test_api_ab_from_snapshots_min_feasible_bars_hint_across_duration_and_multi_
     assert "6 or fewer" not in m_detail
     assert "secret_six" not in m_detail and "secret_four" not in m_detail
 
+
+
+def test_release_warn_tier_badges_and_banner_in_app_js():
+    """Studio UI renders warn gates as amber WARN (never green PASS) and uses custom data-tip (zero title=)."""
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert not re.search(r'\btitle="', js), 'Found native title="..." attribute in app.js (must use data-tip)'
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+
+    chk = subprocess.run(["node", "--check", str(STATIC_DIR / "app.js")], capture_output=True, text=True)
+    assert chk.returncode == 0, f"node --check failed:\n{chk.stderr}"
+
+    s_badge = js.index("function badge(status, labelOverride)")
+    e_badge = js.index("\n  function ", s_badge + 1)
+    s_rel = js.index("function renderReleaseGateBadge(g)")
+    e_rel = js.index("function renderQuickReport(")
+    snippet = (
+        'const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;" }[c]));\n'
+        + js[s_badge:e_badge]
+        + "\n"
+        + js[s_rel:e_rel]
+        + """
+const bWarn = renderReleaseGateBadge({ status: "warn", passed: true, applicable: true });
+const bPass = renderReleaseGateBadge({ status: "pass", passed: true, applicable: true });
+const bFail = renderReleaseGateBadge({ status: "fail", passed: false, applicable: true });
+const bInfo = renderReleaseGateBadge({ status: "info", passed: true, applicable: false });
+const bPend = renderReleaseGateBadge({ status: "pending", passed: true, applicable: true });
+if (!bWarn.includes('badge warn') || !bWarn.includes('>WARN<') || bWarn.includes('PASS')) {
+  console.error("warn gate rendered wrongly:", bWarn); process.exit(2);
+}
+if (!bPass.includes('badge pass') || !bPass.includes('>PASS<')) { console.error("pass bad:", bPass); process.exit(3); }
+if (!bFail.includes('badge fail') || !bFail.includes('>FAIL<')) { console.error("fail bad:", bFail); process.exit(4); }
+if (!bInfo.includes('badge muted') || !bInfo.includes('>INFO<')) { console.error("info bad:", bInfo); process.exit(5); }
+if (!bPend.includes('badge info') || !bPend.includes('TESTING')) { console.error("pend bad:", bPend); process.exit(6); }
+
+const stWarn = releaseBannerState(
+  { passed: true, core_passed: true, codecs_checked: true, gate_details: [{ id: "tp", status: "warn" }] },
+  "Streaming Guidelines", false, 3.1
+);
+if (stWarn.bannerCls !== "warn" || !stWarn.bannerTitle.includes("PASS (with guideline warnings)") || !stWarn.bannerBadge.includes("badge warn") || stWarn.bannerBadge.includes('title="') || !stWarn.bannerBadge.includes('data-tip="')) {
+  console.error("warn banner bad:", stWarn); process.exit(7);
+}
+const stPass = releaseBannerState(
+  { passed: true, core_passed: true, codecs_checked: true, gate_details: [{ id: "tp", status: "pass" }] },
+  "Streaming Guidelines", false, 3.1
+);
+if (stPass.bannerCls !== "pass" || !stPass.bannerBadge.includes("badge pass")) {
+  console.error("pass banner bad:", stPass); process.exit(8);
+}
+const stFail = releaseBannerState(
+  { passed: false, core_passed: false, codecs_checked: true, gate_details: [{ id: "tp", status: "fail" }] },
+  "Streaming Guidelines", false, 3.1
+);
+if (stFail.bannerCls !== "fail" || !stFail.bannerBadge.includes("badge fail")) {
+  console.error("fail banner bad:", stFail); process.exit(9);
+}
+const stPartialCodec = releaseBannerState(
+  {
+    passed: true, core_passed: true, codecs_checked: true,
+    gate_details: [
+      { id: "aac_256k_no_clip", status: "pass", applicable: true, detail: "ok" },
+      { id: "vorbis_160k_no_clip", status: "info", applicable: false, detail: "Encoder unavailable in local ffmpeg" },
+    ],
+  },
+  "Streaming Guidelines", false, 3.1
+);
+if (stPartialCodec.bannerSub.includes("all passed") || !stPartialCodec.bannerSub.includes("INFO")) {
+  console.error("partial codec banner lied:", stPartialCodec); process.exit(10);
+}
+const stProbeErr = releaseBannerState(
+  {
+    passed: true, core_passed: true, codecs_checked: false, codec_encoder_probe_error: "ffmpeg exited 1",
+    gate_details: [{ id: "aac_256k_no_clip", status: "info", applicable: false, detail: "Encoder unavailable: ffmpeg exited 1" }],
+  },
+  "Streaming Guidelines", false, 3.1
+);
+if (stProbeErr.bannerSub.includes("all passed") || !stProbeErr.bannerSub.includes("could not run")) {
+  console.error("probe err banner bad:", stProbeErr); process.exit(11);
+}
+const sumProbeErr = releaseCodecSummary({ codec_encoder_probe_error: "boom", codecs_checked: false, gate_details: [] }, "distrokid", false);
+if (!sumProbeErr.includes("probe error") || sumProbeErr.includes("skipped")) {
+  console.error("probe err summary lied:", sumProbeErr); process.exit(12);
+}
+const sumFailed = releaseCodecSummary(
+  { codecs_checked: false, gate_details: [{ id: "aac_256k_no_clip", status: "info", applicable: false, detail: "Encode failed" }] },
+  "distrokid", false
+);
+if (!sumFailed.includes("unavailable / failed") || sumFailed.includes("skipped")) {
+  console.error("failed codec summary lied:", sumFailed); process.exit(13);
+}
+const sumSkipped = releaseCodecSummary(
+  { codecs_checked: false, gate_details: [{ id: "aac_256k_no_clip", status: "info", applicable: false, detail: "Codec check skipped" }] },
+  "distrokid", false
+);
+if (sumSkipped !== "Lossy codec checks skipped") {
+  console.error("skipped summary bad:", sumSkipped); process.exit(14);
+}
+console.log("OK");
+"""
+    )
+    run = subprocess.run(["node", "-e", snippet], capture_output=True, text=True)
+    assert run.returncode == 0, f"Node UI release-warn check failed:\n{run.stderr}\n{run.stdout}"
+    assert run.stdout.strip() == "OK"

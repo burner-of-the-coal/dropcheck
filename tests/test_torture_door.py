@@ -164,7 +164,9 @@ def test_m1_harmonic_timbres_resist_octave_and_comb_jumps(
         (0.0, 0.0, "PASS"),
         (30.0, 30.0, "WARN"),
         (-30.0, -30.0, "WARN"),
-        (90.0, 90.0, "FAIL"),
+        # +90 deg quadrature on this synth still sums +0.11 dB over 80 ms (constructive -> alignment WARN, mirroring
+        # prescriptions.py); -90 deg sums -0.12 dB (cancellation -> FAIL). Quadrature sits on the 0 dB knife-edge.
+        (90.0, 90.0, "WARN"),
         (-90.0, -90.0, "FAIL"),
         (180.0, 180.0, "FAIL"),
         (-180.0, 180.0, "FAIL"),
@@ -524,7 +526,9 @@ def test_m3_dc_offset_behavior(tmp_path):
     p = write_audio_format(tmp_path / "ac_dc.wav", ac_dc, SR, "wav_24")
     rel = check_release_readiness(p, target="distrokid", sr=SR, check_codecs=False)
     assert rel["ebur128"]["true_peak_db"] > -1.0
-    assert rel["checks"]["true_peak_within_ceiling"] is False
+    # Tiered TP gate: ceiling < TP <= 0.0 dBTP is a "warn" (check stays True); only TP > 0.0 dBTP fails
+    gate = {g["id"]: g for g in rel["gate_details"]}["true_peak_within_ceiling"]
+    assert gate["status"] == "warn" and rel["checks"]["true_peak_within_ceiling"] is True
 
 
 @pytest.mark.parametrize("native_sr,clip_offset", [(44100, 1), (44100, 7), (48000, 0), (96000, 0)])

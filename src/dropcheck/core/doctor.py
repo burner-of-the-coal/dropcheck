@@ -21,7 +21,12 @@ import sys
 from typing import Any
 
 from dropcheck.core.io import require_ffmpeg
-from dropcheck.core.master_qc import STREAMING_CODECS
+from dropcheck.core.master_qc import (
+    AAC_ENCODER_PREFERENCE,
+    STREAMING_CODECS,
+    parse_ffmpeg_audio_encoders,
+    select_streaming_encoders,
+)
 from dropcheck.core.workspace import (
     DEFAULT_WORKSPACE_DIR,
     INDEX_VERSION,
@@ -43,8 +48,7 @@ STUDIO_TITLE = "dropcheck Studio"  # FastAPI app title served in /openapi.json b
 PROBE_TIMEOUT_S = 8.0  # ffmpeg subprocess probes
 STUDIO_PROBE_TIMEOUT_S = 1.5  # loopback HTTP probe of a busy Studio port
 
-# `ffmpeg -encoders` row: type char + 5 flag chars (F S X B D; X = experimental) + name.
-_ENCODER_LINE = re.compile(r"^\s*([AVS])([.FSXBD]{5})\s+([^\s=]\S*)")
+# `ffmpeg -encoders` parsing lives in master_qc (single source shared with `dropcheck release` encoder selection).
 _FFMPEG_VERSION = re.compile(r"version\s+(\S+)")
 
 _QUARANTINE_NOTE = (
@@ -140,16 +144,50 @@ def _locate_ffmpeg() -> tuple[str | None, CheckResult]:
 
 def parse_encoders(output: str) -> dict[str, bool]:
     """Parse `ffmpeg -encoders` into `{audio_encoder_name: is_experimental}` using the real `X` flag."""
-    found: dict[str, bool] = {}
-    for line in output.splitlines():
-        m = _ENCODER_LINE.match(line)
-        if m and m.group(1) == "A":
-            found[m.group(3)] = m.group(2)[2] == "X"
-    return found
+    return parse_ffmpeg_audio_encoders(output)
+
+
+def _aac_encoder_check(name: str, desc: str, encoders: dict[str, bool]) -> CheckResult:
+    """Report which AAC encoder `dropcheck release` will use (same selection as `select_streaming_encoders`)."""
+    choice = select_streaming_encoders(encoders).get("aac_256k")
+    pref = " -> ".join(enc for enc, _a, _d in AAC_ENCODER_PREFERENCE)
+    if choice is None:
+        experimental = [enc for enc, _a, _d in AAC_ENCODER_PREFERENCE if encoders.get(enc) is True]
+        if experimental:
+            return _res(
+                name,
+                WARN,
+                f"no usable AAC encoder: {', '.join(experimental)} present but flagged experimental by ffmpeg ({desc})",
+                "`dropcheck release` does not use experimental encoders and will report the AAC check as "
+                "'Encoder unavailable in local ffmpeg' (run with --no-codecs to skip). "
+                f"Install an ffmpeg build with a non-experimental AAC encoder (preference: {pref}).",
+            )
+        return _res(
+            name,
+            WARN,
+            f"no AAC encoder (aac_at / libfdk_aac / aac) in this ffmpeg ({desc})",
+            "`dropcheck release` will report this codec check as 'Encoder unavailable in local ffmpeg' "
+            f"(run with --no-codecs to skip). Install an ffmpeg build that includes an AAC encoder (preference: {pref}).",
+        )
+    enc, args = choice
+    enc_desc = next(d for e, _a, d in AAC_ENCODER_PREFERENCE if e == enc)
+    args_txt = f" with {' '.join(args)}" if args else ""
+    if enc == "aac":
+        return _res(
+            name,
+            PASS,
+            f"AAC 256k will use aac (FFmpeg native){args_txt}; aac_at / libfdk_aac not available ({desc})",
+            "Optional: an ffmpeg with aac_at (macOS) or libfdk_aac tracks production AAC encoders more closely; "
+            "native aac runs in fast-coder / TNS-off mode to avoid its default twoloop+TNS transient overshoot.",
+        )
+    return _res(name, PASS, f"AAC 256k will use {enc} ({enc_desc}){args_txt} ({desc})")
 
 
 def check_encoders(exe: str | None) -> list[CheckResult]:
-    """One check per lossy codec that `dropcheck release` round-trips (single source: `STREAMING_CODECS`)."""
+    """One check per lossy codec that `dropcheck release` round-trips (single source: `STREAMING_CODECS`).
+
+    The AAC check reports the encoder `dropcheck release` will actually use (`aac_at` -> `libfdk_aac` -> native `aac`).
+    """
     codecs = [(key, codec, desc) for key, codec, _br, _ext, desc in STREAMING_CODECS]
     names = [f"encoder:{codec}" for _key, codec, _desc in codecs]
     if exe is None:
@@ -168,7 +206,10 @@ def check_encoders(exe: str | None) -> list[CheckResult]:
         ]
 
     out: list[CheckResult] = []
-    for (_key, codec, desc), name in zip(codecs, names):
+    for (key, codec, desc), name in zip(codecs, names):
+        if key == "aac_256k":
+            out.append(_aac_encoder_check(name, desc, encoders))
+            continue
         if codec in encoders:
             if encoders[codec]:
                 out.append(
@@ -176,7 +217,8 @@ def check_encoders(exe: str | None) -> list[CheckResult]:
                         name,
                         WARN,
                         f"{codec} is present but flagged experimental by ffmpeg ({desc})",
-                        "`dropcheck release` will use it; results may differ from production encoders.",
+                        "`dropcheck release` does not use experimental encoders and will report this codec check as "
+                        "'Encoder unavailable in local ffmpeg' (run with --no-codecs to skip).",
                     )
                 )
             else:

@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 from dropcheck.cli import main as cli_main
 from dropcheck.cli.main import app
 from dropcheck.core import doctor as dr
-from dropcheck.core.master_qc import STREAMING_CODECS
+from dropcheck.core.master_qc import STREAMING_CODECS, select_streaming_encoders
 from dropcheck.core.workspace import CorruptWorkspaceError, WorkspaceStore
 
 runner = CliRunner()
@@ -303,6 +303,49 @@ def test_parse_encoders_flags_and_filtering():
     got = dr.parse_encoders(ENCODERS_FULL)
     assert got == {"aac": False, "vorbis": True, "libvorbis": False, "opus": True, "libopus": False}
     assert "libx264" not in got and "=" not in got
+
+
+@pytest.mark.parametrize(
+    "listing,expected_enc",
+    [
+        (" A....D aac  AAC\n A..... aac_at  aac (AudioToolbox)\n A....D libfdk_aac  FDK\n", "aac_at"),
+        (" A....D aac  AAC\n A....D libfdk_aac  FDK\n", "libfdk_aac"),
+        (" A..X.D aac_at  x\n A....D aac  AAC\n", "aac"),
+        (" A....D aac  AAC\n", "aac"),
+    ],
+)
+def test_aac_check_reports_encoder_release_will_use(monkeypatch, tmp_path, listing, expected_enc):
+    fake_ffmpeg(monkeypatch, encoders=listing + " A....D libvorbis  v\n A....D libopus  o\n")
+    c = by_name(dr.run_doctor(workspace=tmp_path, port=free_port()))["encoder:aac"]
+    assert c["status"] == dr.PASS
+    assert f"AAC 256k will use {expected_enc} " in c["detail"]
+    # Same selection as `dropcheck release` (single source of truth)
+    assert select_streaming_encoders(dr.parse_encoders(listing))["aac_256k"][0] == expected_enc
+    if expected_enc == "aac":
+        assert "-aac_coder fast -aac_tns 0" in c["detail"] and "aac_at" in c["hint"]
+    else:
+        assert c["hint"] is None and "-aac_coder" not in c["detail"]
+
+
+def test_experimental_only_aac_and_vorbis_warn_release_will_not_use_them(monkeypatch, tmp_path):
+    fake_ffmpeg(monkeypatch, encoders=" A..X.D aac_at  x\n A..X.D libvorbis  v\n A....D libopus  o\n")
+    c = by_name(dr.run_doctor(workspace=tmp_path, port=free_port()))
+    assert c["encoder:aac"]["status"] == dr.WARN
+    assert "aac_at" in c["encoder:aac"]["detail"] and "experimental" in c["encoder:aac"]["detail"]
+    assert "Encoder unavailable in local ffmpeg" in c["encoder:aac"]["hint"]
+    assert c["encoder:libvorbis"]["status"] == dr.WARN
+    assert "does not use experimental" in c["encoder:libvorbis"]["hint"]
+    assert c["encoder:libopus"]["status"] == dr.PASS
+
+
+def test_missing_all_aac_encoders_warns_explicitly(monkeypatch, tmp_path):
+    fake_ffmpeg(monkeypatch, encoders=" A....D libvorbis  v\n A....D libopus  o\n")
+    c = by_name(dr.run_doctor(workspace=tmp_path, port=free_port()))
+    assert c["encoder:aac"]["status"] == dr.WARN
+    assert "no AAC encoder (aac_at / libfdk_aac / aac)" in c["encoder:aac"]["detail"]
+    assert "Encoder unavailable in local ffmpeg" in c["encoder:aac"]["hint"]
+    assert c["encoder:libvorbis"]["status"] == dr.PASS
+    assert c["encoder:libopus"]["status"] == dr.PASS
 
 
 # ------------------------------------------------------------------ port

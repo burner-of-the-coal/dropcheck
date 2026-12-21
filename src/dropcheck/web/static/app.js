@@ -72,12 +72,18 @@
 
       lines.push("## dropcheck Quick Master & Release Report");
       if (report.master) lines.push(`- Track: ${basenameOnly(report.master)}`);
-      lines.push(`- Profile: ${targetName} | Overall: ${rel.codecs_pending ? "CORE READY (codecs running)" : (rel.passed ? "PASS" : "FIX NEEDED")}`);
+      const hasWarn = (rel.gate_details || []).some((g) => g.status === "warn");
+      const overallLbl = rel.codecs_pending
+        ? "CORE READY (codecs running)"
+        : (!rel.passed ? "FIX NEEDED" : (hasWarn ? "PASS (with guideline warnings)" : "PASS"));
+      lines.push(`- Profile: ${targetName} | Overall: ${overallLbl}`);
       lines.push(`- Tempo: ${report.bpm ?? "-"} BPM${report.bpm_confident === false ? " (low confidence / non-4/4)" : ""}`);
       lines.push(`- Loudness (EBU R128): ${fmt(ebu.lufs, "LUFS")} | True Peak: ${fmt(ebu.true_peak_db, "dBTP", true)} | LRA: ${fmt(ebu.lra, "LU")} | PLR: ${fmt(ebu.plr_db, "dB")}`);
       lines.push(`- Streaming Norm Est: Spotify ${fmt(sn.spotify_gain_db, "dB", true)} | Apple ${fmt(sn.apple_music_gain_db, "dB", true)} | YouTube ${fmt(sn.youtube_gain_db, "dB", true)}`);
       if (rel.codecs_checked) {
-        lines.push(`- Lossy Codec Round-Trip TP: AAC 256k ${fmt(codecs.aac_256k, "dBTP", true)} | Vorbis 160k ${fmt(codecs.vorbis_160k, "dBTP", true)} | Opus 160k ${fmt(codecs.opus_160k, "dBTP", true)}`);
+        const enc = rel.codec_encoders_used || {};
+        const aacEnc = enc.aac_256k ? ` [${enc.aac_256k}]` : "";
+        lines.push(`- Lossy Codec Round-Trip TP: AAC 256k${aacEnc} ${fmt(codecs.aac_256k, "dBTP", true)} | Vorbis 160k ${fmt(codecs.vorbis_160k, "dBTP", true)} | Opus 160k ${fmt(codecs.opus_160k, "dBTP", true)}`);
       }
       lines.push(`- Sub-Bass Mono (20-100 Hz): mono loss ${fmt(sub.mono_loss_db, "dB")} | Side/Mid ${fmt(sub.side_to_mid_db, "dB")} | corr ${sub.corr ?? "-"} | tier: ${rel.sub_mono_tier || "-"}`);
       lines.push(`- Clipped Samples: ${rel.clipped_samples ?? 0} | Low-End Share (20-150 Hz): ${fmt(tel.low_pct_st, "%")} | Ending Check: ${(rel.outro_exit || {}).reason || "-"}`);
@@ -825,6 +831,100 @@
   }
 
   // ---------------- TAB 1: QUICK MASTER & RELEASE CHECK (PROGRESSIVE ~7s CORE + LIVE CODECS) ----------------
+  function renderReleaseGateBadge(g) {
+    if (g.status === "pending") {
+      return badge("info", "TESTING…");
+    }
+    if (!g.applicable || g.status === "info") {
+      return badge("muted", "INFO");
+    }
+    if (g.status === "warn") {
+      return badge("warn", "WARN");
+    }
+    if (g.status === "fail" || !g.passed) {
+      return badge("fail", "FAIL");
+    }
+    return badge("pass", "PASS");
+  }
+
+  function releaseBannerState(rel, targetName, pendingCodecs, elapsed_s) {
+    const hasWarn = (rel.gate_details || []).some((g) => g.status === "warn");
+    if (pendingCodecs) {
+      const coreOk = rel.core_passed !== false;
+      return {
+        bannerCls: coreOk ? "info" : "fail",
+        bannerTitle: coreOk
+          ? `✓ Core Telemetry Ready (${elapsed_s ?? ""}s) — Testing Streaming Codecs...`
+          : `✕ Core Checks Flagged (${elapsed_s ?? ""}s) — Finishing Codec Checks...`,
+        bannerSub: "Loudness, True Peak, 20–100 Hz mono sub, and tonal profile are ready now. AAC 256k, Ogg Vorbis 160k, and Opus 160k rows are filling in live below.",
+        bannerBadge: badge("info", "TESTING CODECS"),
+      };
+    }
+    if (!rel.passed) {
+      return {
+        bannerCls: "fail",
+        bannerTitle: "✕ Needs Attention Before Release",
+        bannerSub: "Review the ranked engineering findings below before releasing or playing out.",
+        bannerBadge: badge("fail", "FIX NEEDED"),
+      };
+    }
+    if (hasWarn) {
+      return {
+        bannerCls: "warn",
+        bannerTitle: `✓ PASS (with guideline warnings) — ${targetName}`,
+        bannerSub: "No hard technical defects found. One or more headroom or lossy-codec guidelines raised amber warnings below.",
+        bannerBadge: `<span class="badge warn" data-tip="Passed all hard defect gates; review amber headroom guideline notes below">PASS · WARN</span>`,
+      };
+    }
+    const codecGates = (rel.gate_details || []).filter((g) => g.id && g.id.endsWith("_no_clip"));
+    const allCodecsPassed = codecGates.length > 0 && codecGates.every((g) => g.applicable && g.status === "pass");
+    const someCodecsUnavailable = Boolean(
+      rel.codec_encoder_probe_error ||
+      codecGates.some((g) => !g.applicable && g.status === "info" && !/skipped/i.test(g.detail || ""))
+    );
+    let passSub;
+    if (allCodecsPassed) {
+      passSub = "True Peak headroom, digital clipping, 20–100 Hz mono sub, ending fade, and real AAC/Vorbis/Opus round-trips all passed.";
+    } else if (rel.codecs_checked && someCodecsUnavailable) {
+      passSub = "Core checks and available lossy codec round-trips passed (unavailable or failed codec encoder(s) noted as INFO below).";
+    } else if (someCodecsUnavailable) {
+      passSub = "Core checks passed, but lossy codec round-trips could not run (see INFO details below).";
+    } else {
+      passSub = `True Peak headroom, digital clipping, and 20–100 Hz mono sub checks passed for ${targetName}.`;
+    }
+    return {
+      bannerCls: "pass",
+      bannerTitle: `✓ Meets ${targetName}`,
+      bannerSub: passSub,
+      bannerBadge: badge("pass", "PASS"),
+    };
+  }
+
+  function releaseCodecSummary(rel, profile, pendingCodecs) {
+    const c = rel.codec_roundtrip_tp_dbtp || {};
+    const encUsed = rel.codec_encoders_used || {};
+    const fmtTp = (v, isPending) => (v != null ? `${v >= 0 ? "+" : ""}${v}` : (isPending ? "…" : "-"));
+    if (profile === "club") {
+      return "Lossless Club WAV (no lossy encode)";
+    }
+    if (pendingCodecs || rel.codecs_checked) {
+      const gateById = Object.fromEntries((rel.gate_details || []).map((g) => [g.id, g]));
+      const aacP = gateById.aac_256k_no_clip?.status === "pending";
+      const vorP = gateById.vorbis_160k_no_clip?.status === "pending";
+      const opuP = gateById.opus_160k_no_clip?.status === "pending";
+      const aacEnc = encUsed.aac_256k ? ` (${encUsed.aac_256k})` : "";
+      return `AAC${aacEnc} ${fmtTp(c.aac_256k, aacP)} · Vorbis ${fmtTp(c.vorbis_160k, vorP)} · Opus ${fmtTp(c.opus_160k, opuP)} dBTP`;
+    }
+    if (rel.codec_encoder_probe_error) {
+      return "Lossy codec encoders unavailable (probe error — see checklist)";
+    }
+    const codecGates = (rel.gate_details || []).filter((g) => g.id && g.id.endsWith("_no_clip"));
+    if (codecGates.some((g) => !g.applicable && g.status === "info" && !/skipped/i.test(g.detail || ""))) {
+      return "Lossy codec round-trips unavailable / failed (see checklist)";
+    }
+    return "Lossy codec checks skipped";
+  }
+
   function renderQuickReport(d, { isPartial = false, elapsed_s = null } = {}) {
     if (d.bpm_confident) syncGridBpm(d.bpm);
     $("#quick-results").classList.remove("hidden");
@@ -832,7 +932,6 @@
     const rel = d.release_qc || {};
     const ebu = d.master_ebur128 || {};
     const sn = rel.streaming_normalization || {};
-    const c = rel.codec_roundtrip_tp_dbtp || {};
     const sub = rel.sub_stereo_20_100 || rel.sub_stereo_20_150 || {};
     const tel = d.drop_telemetry || {};
     const targetName = d.profile === "distrokid" ? "Streaming Guidelines" : "Club / DJ WAV Guidelines";
@@ -842,29 +941,12 @@
       ? `<span class="badge info">${esc(d.bpm)} BPM${d.bpm_detected ? " (auto)" : ""}</span>`
       : `<span class="badge muted" data-tip="Non-4/4 or downtempo groove detected">~${esc(d.bpm)} BPM (non-4/4)</span>`;
 
-    let bannerCls = rel.passed ? "pass" : "fail";
-    let bannerTitle = rel.passed ? `✓ Meets ${targetName}` : `✕ Needs Attention Before Release`;
-    let bannerSub = rel.passed
-      ? (rel.codecs_checked
-          ? "True Peak headroom, digital clipping, 20–100 Hz mono sub, ending fade, and real AAC/Vorbis/Opus round-trips all passed."
-          : `True Peak headroom, digital clipping, and 20–100 Hz mono sub checks passed for ${targetName}.`)
-      : "Review the ranked engineering findings below before releasing or playing out.";
-    let bannerBadge = badge(rel.passed ? "pass" : "fail", rel.passed ? "PASS" : "FIX NEEDED");
-
-    if (pendingCodecs) {
-      const coreOk = rel.core_passed !== false;
-      bannerCls = coreOk ? "info" : "fail";
-      bannerTitle = coreOk
-        ? `✓ Core Telemetry Ready (${elapsed_s ?? ""}s) — Testing Streaming Codecs...`
-        : `✕ Core Checks Flagged (${elapsed_s ?? ""}s) — Finishing Codec Checks...`;
-      bannerSub = "Loudness, True Peak, 20–100 Hz mono sub, and tonal profile are ready now. AAC 256k, Ogg Vorbis 160k, and Opus 160k rows are filling in live below.";
-      bannerBadge = badge("info", "TESTING CODECS");
-    }
+    const { bannerCls, bannerTitle, bannerSub, bannerBadge } = releaseBannerState(rel, targetName, pendingCodecs, elapsed_s);
 
     $("#quick-banner").innerHTML = `
       <div class="verdict-banner ${bannerCls}">
         <div>
-          <div class="verdict-title">${bannerTitle}</div>
+          <div class="verdict-title">${esc(bannerTitle)}</div>
           <div class="hint" style="margin-top:2px">${esc(bannerSub)}</div>
         </div>
         <div class="verdict-meta">
@@ -881,19 +963,7 @@
       ? "Minimal Sub (Safe)"
       : (tier === "clean" ? "Tight Mono Lock" : (tier === "warn" ? "Safe (Mild Warmth)" : "Mono Collapse Risk"));
 
-    const fmtTp = (v, isPending) => (v != null ? `${v >= 0 ? "+" : ""}${v}` : (isPending ? "…" : "-"));
-    let codecSummary = "";
-    if (d.profile === "club") {
-      codecSummary = "Lossless Club WAV (no lossy encode)";
-    } else if (pendingCodecs || rel.codecs_checked) {
-      const gateById = Object.fromEntries((rel.gate_details || []).map((g) => [g.id, g]));
-      const aacP = gateById.aac_256k_no_clip?.status === "pending";
-      const vorP = gateById.vorbis_160k_no_clip?.status === "pending";
-      const opuP = gateById.opus_160k_no_clip?.status === "pending";
-      codecSummary = `AAC ${fmtTp(c.aac_256k, aacP)} · Vorbis ${fmtTp(c.vorbis_160k, vorP)} · Opus ${fmtTp(c.opus_160k, opuP)} dBTP`;
-    } else {
-      codecSummary = "Lossy codec checks skipped";
-    }
+    const codecSummary = releaseCodecSummary(rel, d.profile, pendingCodecs);
 
     $("#quick-kpis").innerHTML = `
       <div class="kpi">
@@ -921,14 +991,7 @@
     renderPrescriptions($("#quick-rx"), d.prescriptions, { mode: "quick_master", report: d });
 
     const gRows = (rel.gate_details || []).map((g) => {
-      let cellBadge;
-      if (g.status === "pending") {
-        cellBadge = badge("info", "TESTING…");
-      } else if (!g.applicable || g.status === "info") {
-        cellBadge = badge("muted", "INFO");
-      } else {
-        cellBadge = badge(g.passed ? "pass" : "fail", g.passed ? "PASS" : "FAIL");
-      }
+      const cellBadge = renderReleaseGateBadge(g);
       return `
         <tr>
           <td><strong>${esc(g.label)}</strong><div class="hint" style="margin-top:2px">${esc(g.detail)}</div></td>

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import logging
 import math
+import re
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Callable
@@ -11,8 +14,15 @@ from typing import Callable
 import numpy as np
 from scipy.signal import resample_poly
 
+_log = logging.getLogger(__name__)
+
 from dropcheck.core.beatgrid import bar_sample
-from dropcheck.core.cancel import CancelToken, bind_cancel_token, get_active_cancel_token
+from dropcheck.core.cancel import (
+    CancelToken,
+    JobCancelledError,
+    bind_cancel_token,
+    get_active_cancel_token,
+)
 from dropcheck.core.io import (
     DEFAULT_SR,
     count_native_clipped_samples,
@@ -31,11 +41,120 @@ from dropcheck.core.stems import parseval_band_rms
 #   - AAC 256k: Apple Music, YouTube (fallback/iOS), Spotify Web Player
 #   - Ogg Vorbis 160k: Spotify Desktop & Mobile (Normal/High tiers; 320k Very High has smaller overshoot)
 #   - Opus 160k: YouTube primary web/app delivery
+# The second field is the baseline ffmpeg encoder family; for AAC the actual encoder is chosen at run time from
+# `AAC_ENCODER_PREFERENCE` (see `select_streaming_encoders`) and recorded in `release_qc["codec_encoders_used"]`.
 STREAMING_CODECS: tuple[tuple[str, str, str, str, str], ...] = (
     ("aac_256k", "aac", "256k", "m4a", "AAC 256k (Apple Music / YouTube / Spotify Web)"),
     ("vorbis_160k", "libvorbis", "160k", "ogg", "Ogg Vorbis 160k (Spotify Desktop / Mobile)"),
     ("opus_160k", "libopus", "160k", "opus", "Opus 160k (YouTube)"),
 )
+
+# AAC encoder preference, best first: (ffmpeg encoder name, extra ffmpeg args, human description).
+# FFmpeg's native `aac` with its default `twoloop` coder + TNS was measured to inject a +4..+6 dB transient
+# post-decode True Peak overshoot on hot commercial masters that Apple's own encoder (`aac_at`) does not produce;
+# `-aac_coder fast -aac_tns 0` removes most of that encoder artifact, so native `aac` is only used in that mode.
+AAC_ENCODER_PREFERENCE: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("aac_at", (), "Apple CoreAudio AAC (AudioToolbox)"),
+    ("libfdk_aac", (), "Fraunhofer FDK AAC"),
+    ("aac", ("-aac_coder", "fast", "-aac_tns", "0"), "FFmpeg native AAC (-aac_coder fast -aac_tns 0)"),
+)
+
+# Release QC tiers (Finding #2): hard technical defects FAIL, mastering headroom guidelines WARN.
+TP_METER_TOLERANCE_DB = 0.05  # ffmpeg ebur128 prints True Peak to 0.1 dB; tolerance on the guideline ceiling only
+TP_HARD_CLIP_DBTP = 0.0  # source True Peak above this = real inter-sample clipping on playback/DAC -> fail
+CODEC_TP_WARN_MAX_DBTP = 1.5  # post-decode overshoot in (0, +1.5] dBTP -> warn; above -> fail
+# +1.5 calibrated on 22 commercial masters (Bicep Isles, Jon Hopkins Singularity): every clean -0.4..0.0 dBTP master
+# landed at <= +1.4 dBTP after AAC/Vorbis/Opus, while the +2.2..+2.5 dBTP sources (Captain Hook, Noisia, Bicep Siena)
+# measured +2.1..+4.3 dBTP post-encode (and already FAIL the source True Peak gate).
+
+# `ffmpeg -encoders` row: type char + 5 flag chars (F S X B D; X = experimental) + name.
+_ENCODER_LINE = re.compile(r"^\s*([AVS])([.FSXBD]{5})\s+([^\s=]\S*)")
+
+
+def parse_ffmpeg_audio_encoders(output: str) -> dict[str, bool]:
+    """Parse `ffmpeg -encoders` into `{audio_encoder_name: is_experimental}` using the real `X` flag."""
+    found: dict[str, bool] = {}
+    for line in output.splitlines():
+        m = _ENCODER_LINE.match(line)
+        if m and m.group(1) == "A":
+            found[m.group(3)] = m.group(2)[2] == "X"
+    return found
+
+
+def select_streaming_encoders(
+    available: dict[str, bool],
+) -> dict[str, tuple[str, tuple[str, ...]] | None]:
+    """Pick the ffmpeg encoder (+ extra args) per `STREAMING_CODECS` key from parsed `ffmpeg -encoders` output.
+
+    Only non-experimental encoders are eligible (ffmpeg refuses experimental ones without `-strict`). AAC follows
+    `AAC_ENCODER_PREFERENCE`; Vorbis/Opus require `libvorbis` / `libopus`. `None` = no eligible encoder.
+    """
+    chosen: dict[str, tuple[str, tuple[str, ...]] | None] = {}
+    for key, codec, *_ in STREAMING_CODECS:
+        if key == "aac_256k":
+            chosen[key] = next(
+                ((name, args) for name, args, _desc in AAC_ENCODER_PREFERENCE if available.get(name) is False),
+                None,
+            )
+        else:
+            chosen[key] = (codec, ()) if available.get(codec) is False else None
+    return chosen
+
+
+def probe_streaming_encoders(
+    ffmpeg_bin: str = "ffmpeg",
+    cancel_token: CancelToken | None = None,
+) -> tuple[dict[str, tuple[str, tuple[str, ...]] | None], str | None]:
+    """Run `ffmpeg -encoders` and select encoders. Returns `(choices, probe_error)`; on error all choices are None."""
+    none_choice: dict[str, tuple[str, tuple[str, ...]] | None] = {key: None for key, *_ in STREAMING_CODECS}
+    tok = cancel_token or get_active_cancel_token()
+    try:
+        exe = require_ffmpeg(ffmpeg_bin)
+        proc = run_subprocess([exe, "-hide_banner", "-encoders"], text=True, check=False, cancel_token=tok)
+    except JobCancelledError:
+        raise
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return none_choice, f"`ffmpeg -encoders` could not run: {exc}"
+    if proc.returncode != 0:
+        return none_choice, f"`ffmpeg -encoders` exited with code {proc.returncode}"
+    available = parse_ffmpeg_audio_encoders(proc.stdout or "")
+    if not available:
+        return none_choice, "`ffmpeg -encoders` listed no audio encoders (unparseable output)"
+    return select_streaming_encoders(available), None
+
+
+def encoder_choices_from_used(
+    encoders_used: dict[str, str | None] | None,
+) -> dict[str, tuple[str, tuple[str, ...]] | None]:
+    """Reconstruct `(encoder, extra_args)` map from `release_qc['codec_encoders_used']` without re-probing ffmpeg."""
+    aac_args = {name: args for name, args, _desc in AAC_ENCODER_PREFERENCE}
+    used = encoders_used or {}
+    out: dict[str, tuple[str, tuple[str, ...]] | None] = {}
+    for key, *_ in STREAMING_CODECS:
+        enc = used.get(key)
+        if enc is None:
+            out[key] = None
+        else:
+            out[key] = (enc, aac_args.get(enc, ()) if key == "aac_256k" else ())
+    return out
+
+
+def true_peak_tier(tp_dbtp: float, ceiling_dbtp: float) -> str:
+    """Source True Peak tier: `pass` within guideline ceiling, `warn` above it but <= 0.0 dBTP, `fail` above 0.0 dBTP."""
+    if tp_dbtp <= ceiling_dbtp + TP_METER_TOLERANCE_DB:
+        return "pass"
+    if tp_dbtp <= TP_HARD_CLIP_DBTP:
+        return "warn"
+    return "fail"
+
+
+def codec_tp_tier(tp_dbtp: float) -> str:
+    """Post-decode True Peak tier: `pass` <= 0.0, `warn` in (0.0, +1.5], `fail` above +1.5 dBTP."""
+    if tp_dbtp <= 0.0:
+        return "pass"
+    if tp_dbtp <= CODEC_TP_WARN_MAX_DBTP:
+        return "warn"
+    return "fail"
 
 
 def _oversampled_true_peak_db(buf: np.ndarray) -> float:
@@ -502,6 +621,17 @@ def audit_drop_consistency(
     return {"per_drop_low_dbfs": per_drop, "spread_db": spread}
 
 
+EncoderChoice = tuple[str, tuple[str, ...]]
+
+
+def _encoder_desc(name: str | None) -> str:
+    """Human description of an ffmpeg encoder name used for a streaming codec gate."""
+    for enc, _args, desc in AAC_ENCODER_PREFERENCE:
+        if enc == name:
+            return f"{enc}: {desc}"
+    return str(name)
+
+
 def _codec_roundtrip_true_peak(
     audio_path: Path,
     codec: str,
@@ -509,11 +639,14 @@ def _codec_roundtrip_true_peak(
     ext: str,
     ffmpeg_bin: str = "ffmpeg",
     cancel_token: CancelToken | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> float | None:
-    """Encode audio via lossy streaming codec (`aac`, `libvorbis`, `libopus`) and measure post-decode True Peak.
+    """Encode audio via a lossy streaming encoder (e.g. `aac_at`, `libvorbis`, `libopus`) and measure post-decode True Peak.
 
     Strips embedded album-art video streams (`-vn -sn -dn`) and resamples to 48 kHz stereo (`-ar 48000 -ac 2`)
     so commercial FLACs with cover art and 96/192 kHz hi-res masters encode cleanly just like streaming pipelines.
+    `extra_args` are encoder options placed after `-c:a` (e.g. `-aac_coder fast -aac_tns 0` for native `aac`).
+    Returns None when the encode fails (the caller reports it explicitly).
     """
     exe = require_ffmpeg(ffmpeg_bin)
     tok = cancel_token or get_active_cancel_token()
@@ -524,7 +657,7 @@ def _codec_roundtrip_true_peak(
                 exe, "-v", "error", "-y", "-i", str(audio_path),
                 "-vn", "-sn", "-dn",
                 "-ar", "48000", "-ac", "2",
-                "-c:a", codec, "-b:a", bitrate, str(enc_path),
+                "-c:a", codec, *extra_args, "-b:a", bitrate, str(enc_path),
             ]
             proc = run_subprocess(cmd, text=True, check=False, cancel_token=tok)
             if proc.returncode != 0 or not enc_path.exists():
@@ -538,18 +671,47 @@ def run_streaming_codec_checks(
     on_codec_done: Callable[[str, float | None, dict[str, float | None]], None] | None = None,
     cancel_token: CancelToken | None = None,
     ffmpeg_bin: str = "ffmpeg",
+    encoders: dict[str, EncoderChoice | None] | None = None,
+    probe_meta: dict[str, object] | None = None,
 ) -> dict[str, float | None]:
-    """Run parallel AAC 256k, Ogg Vorbis 160k, and Opus 160k round-trip True Peak checks."""
+    """Run parallel AAC 256k, Ogg Vorbis 160k, and Opus 160k round-trip True Peak checks.
+
+    `encoders` maps codec key -> `(ffmpeg encoder, extra args)`. Keys without an eligible encoder are not encoded; they
+    report None immediately (and still fire `on_codec_done`). When `encoders` is omitted, probes `ffmpeg -encoders`:
+    callers that need structured probe diagnostics (`encoders_used` and `probe_error`) should pass either pre-probed
+    `encoders=` or `probe_meta={}`; if `probe_meta` is omitted and probing fails, a warning is logged.
+    """
     p = Path(audio_path)
     tok = cancel_token or get_active_cancel_token()
     if tok is not None:
         tok.check()
+    probe_err: str | None = None
+    if encoders is None:
+        encoders, probe_err = probe_streaming_encoders(ffmpeg_bin, cancel_token=tok)
+    if probe_meta is not None:
+        probe_meta["encoders_used"] = {
+            key: (encoders[key][0] if encoders.get(key) is not None else None)
+            for key, *_ in STREAMING_CODECS
+        }
+        probe_meta["probe_error"] = probe_err
+    elif probe_err is not None:
+        _log.warning("Streaming codec encoder probe failed (pass probe_meta={} to capture): %s", probe_err)
 
     results: dict[str, float | None] = {key: None for key, *_ in STREAMING_CODECS}
-    with ThreadPoolExecutor(max_workers=len(STREAMING_CODECS)) as pool:
+    runnable = [
+        (key, encoders[key], bitrate, ext)
+        for key, _codec, bitrate, ext, _ in STREAMING_CODECS
+        if encoders.get(key) is not None
+    ]
+    for key, *_ in STREAMING_CODECS:
+        if encoders.get(key) is None and on_codec_done is not None:
+            on_codec_done(key, None, dict(results))
+    if not runnable:
+        return results
+    with ThreadPoolExecutor(max_workers=len(runnable)) as pool:
         fut_to_key = {
-            pool.submit(_codec_roundtrip_true_peak, p, codec, bitrate, ext, ffmpeg_bin, tok): key
-            for key, codec, bitrate, ext, _ in STREAMING_CODECS
+            pool.submit(_codec_roundtrip_true_peak, p, enc[0], bitrate, ext, ffmpeg_bin, tok, tuple(enc[1])): key
+            for key, enc, bitrate, ext in runnable
         }
         try:
             for fut in as_completed(fut_to_key):
@@ -570,11 +732,16 @@ def _build_codec_gate_entries(
     *,
     run_codecs: bool,
     pending_keys: set[str],
+    encoders_used: dict[str, str | None] | None,
+    probe_error: str | None,
 ) -> tuple[dict[str, bool], list[dict]]:
+    """Codec gates: post-decode TP <= 0.0 pass, (0.0, +1.5] warn, > +1.5 fail; `checks[id] = status != 'fail'`."""
     checks_c: dict[str, bool] = {}
     details_c: list[dict] = []
-    for key, _, _, _, label in STREAMING_CODECS:
+    for key, codec, _, _, label in STREAMING_CODECS:
         gate_id = f"{key}_no_clip"
+        enc = (encoders_used or {}).get(key)
+        enc_txt = f" via {_encoder_desc(enc)}" if enc else ""
         if key in pending_keys:
             checks_c[gate_id] = True
             details_c.append({
@@ -583,24 +750,58 @@ def _build_codec_gate_entries(
                 "passed": True,
                 "status": "pending",
                 "applicable": True,
-                "detail": "Encoding & measuring post-decode True Peak in background...",
+                "encoder": enc,
+                "detail": f"Encoding{enc_txt} & measuring post-decode True Peak in background...",
             })
-        else:
-            tp = codec_tps.get(key)
-            ok = True if tp is None else bool(tp <= 0.0)
-            checks_c[gate_id] = ok
+            continue
+        tp = codec_tps.get(key)
+        if tp is None:
+            checks_c[gate_id] = True
+            if not run_codecs:
+                why = "Codec check skipped"
+            elif probe_error:
+                why = f"Encoder unavailable: {probe_error}"
+            elif encoders_used is None:
+                why = "Encoder unavailable or encode failed in local ffmpeg (encoder selection not recorded)"
+            elif enc is None:
+                family = "AAC (aac_at / libfdk_aac / aac)" if key == "aac_256k" else codec
+                why = f"Encoder unavailable in local ffmpeg: no non-experimental {family} encoder listed by `ffmpeg -encoders`"
+            else:
+                why = f"Encode / decode with {_encoder_desc(enc)} failed in local ffmpeg — no measurement"
             details_c.append({
                 "id": gate_id,
                 "label": label,
-                "passed": ok,
-                "status": ("pass" if ok else "fail") if tp is not None else "info",
-                "applicable": tp is not None,
-                "detail": (
-                    f"Post-encode True Peak = {tp:+.2f} dBTP (guideline <= 0.0 dBTP)"
-                    if tp is not None
-                    else ("Encoder unavailable in local ffmpeg" if run_codecs else "Codec check skipped")
-                ),
+                "passed": True,
+                "status": "info",
+                "applicable": False,
+                "encoder": enc,
+                "detail": why,
             })
+            continue
+        tier = codec_tp_tier(tp)
+        ok = tier != "fail"
+        checks_c[gate_id] = ok
+        if tier == "pass":
+            msg = "within 0.0 dBTP"
+        elif tier == "warn":
+            msg = (
+                f"mild lossy inter-sample overshoot (0.0 to +{CODEC_TP_WARN_MAX_DBTP:.1f} dBTP), typical of "
+                "-0.1..-0.3 dBTP commercial masters; pull the limiter ceiling toward -1.0 dBTP to eliminate"
+            )
+        else:
+            msg = (
+                f"heavy post-encode clipping risk (> +{CODEC_TP_WARN_MAX_DBTP:.1f} dBTP); lower the master True Peak "
+                "ceiling for the streaming master"
+            )
+        details_c.append({
+            "id": gate_id,
+            "label": label,
+            "passed": ok,
+            "status": tier,
+            "applicable": True,
+            "encoder": enc,
+            "detail": f"Post-encode True Peak = {tp:+.2f} dBTP{enc_txt} — {msg}",
+        })
     return checks_c, details_c
 
 
@@ -610,19 +811,37 @@ def apply_codec_results(
     *,
     pending_keys: set[str] | None = None,
     run_codecs: bool = True,
+    encoders_used: dict[str, str | None] | None = None,
+    probe_error: str | None = None,
 ) -> dict:
-    """Merge streaming codec round-trip results into an existing `check_release_readiness` dict."""
+    """Merge streaming codec round-trip results into an existing `check_release_readiness` dict.
+
+    `encoders_used` (codec key -> ffmpeg encoder name) defaults to `rel["codec_encoders_used"]`. Overall `passed`
+    fails only on gates whose status is `fail` (`warn` / `info` / `pending` do not fail the release).
+    """
     pending = set(pending_keys or ())
     updated = dict(rel)
     merged_tps = {key: codec_tps.get(key) for key, *_ in STREAMING_CODECS}
     updated["codec_roundtrip_tp_dbtp"] = merged_tps
+    enc_used = encoders_used if encoders_used is not None else rel.get("codec_encoders_used")
+    if enc_used is not None:
+        updated["codec_encoders_used"] = {key: enc_used.get(key) for key, *_ in STREAMING_CODECS}
+    eff_probe_err = probe_error if probe_error is not None else rel.get("codec_encoder_probe_error")
+    if eff_probe_err is not None or "codec_encoder_probe_error" in rel:
+        updated["codec_encoder_probe_error"] = eff_probe_err
 
     codec_gate_ids = {f"{key}_no_clip" for key, *_ in STREAMING_CODECS}
     base_checks = {k: v for k, v in (rel.get("checks") or {}).items() if k not in codec_gate_ids}
     base_details = [g for g in (rel.get("gate_details") or []) if g.get("id") not in codec_gate_ids]
 
     if rel.get("target") == "distrokid":
-        c_checks, c_details = _build_codec_gate_entries(merged_tps, run_codecs=run_codecs, pending_keys=pending)
+        c_checks, c_details = _build_codec_gate_entries(
+            merged_tps,
+            run_codecs=run_codecs,
+            pending_keys=pending,
+            encoders_used=enc_used,
+            probe_error=eff_probe_err,
+        )
         base_checks.update(c_checks)
         base_details.extend(c_details)
 
@@ -650,7 +869,14 @@ def check_release_readiness(
     Empirically calibrated against 20 diverse commercial masters (psytrance, progressive, 24-bit remasters, live & LP):
       - Engineering ceilings: `-1.0 dBTP` (streaming) and `-0.5 dBTP` (club/DJ WAV) are mastering headroom guidelines
         (with a `+0.05 dB` ffmpeg ebur128 rounding tolerance) to prevent DAC/codec inter-sample clipping, not official
-        distributor or CDJ rejection rules.
+        distributor or CDJ rejection rules. Hard technical defects FAIL; guideline misses WARN (`true_peak_tier`):
+          * `pass`: `tp <= ceiling (+0.05)`
+          * `warn`: `ceiling < tp <= 0.0 dBTP` (fine for playback, minor lossy inter-sample overshoot risk)
+          * `fail`: `tp > 0.0 dBTP` (real inter-sample clipping)
+      - Lossy round-trip gates (`aac_256k` / `vorbis_160k` / `opus_160k`): post-decode `tp <= 0.0` pass,
+        `0.0 < tp <= +1.5` warn, `tp > +1.5` fail. The AAC encoder is picked from `AAC_ENCODER_PREFERENCE`
+        (`aac_at` -> `libfdk_aac` -> native `aac -aac_coder fast -aac_tns 0`) and recorded in `codec_encoders_used`.
+      - `checks[gate] = status != "fail"`; `core_passed` / `passed` fail only on `fail` (never on `warn` / `info`).
       - Sub-bass mono gate (`20–100 Hz`) uses a single coherent physical metric — `mono_loss_db`
         (algebraically 1-to-1 with `Side/Mid` via `mono_loss_db = -10*log10(1 + 10**(sm_db/10))`), gated by
         meaningful sub energy (`sub_20_100_dbfs > -48 dBFS` and within `32 dB` of fullband RMS):
@@ -736,7 +962,8 @@ def check_release_readiness(
     outro_abrupt_cut = bool(outro_exit["abrupt_exit"])
     outro_quiet_ambience = bool((not outro_abrupt_cut) and outro_last2s_db > -55.0)
 
-    tp_ok = bool(ebu.true_peak_db <= tp_limit + 0.05)
+    tp_tier = true_peak_tier(ebu.true_peak_db, tp_limit)
+    tp_ok = tp_tier != "fail"
     clips_ok = bool(clipped_samples == 0)
     outro_ok = (not outro_abrupt_cut) if outro_applicable else True
 
@@ -784,17 +1011,29 @@ def check_release_readiness(
         if target == "distrokid"
         else "True Peak Headroom Guideline (Club / DJ WAV <= -0.5 dBTP)"
     )
-    tp_detail = (
-        f"{ebu.true_peak_db:+.2f} dBTP (engineering guideline <= {tp_limit:.1f} dBTP, +0.05 dB meter tolerance, to leave headroom for "
-        f"{'lossy encoders & DACs' if target == 'distrokid' else 'CDJ/DAC reconstruction'})"
-    )
+    if tp_tier == "pass":
+        tp_detail = (
+            f"{ebu.true_peak_db:+.2f} dBTP (engineering guideline <= {tp_limit:.1f} dBTP, +0.05 dB meter tolerance, to leave headroom for "
+            f"{'lossy encoders & DACs' if target == 'distrokid' else 'CDJ/DAC reconstruction'})"
+        )
+    elif tp_tier == "warn":
+        tp_detail = (
+            f"{ebu.true_peak_db:+.2f} dBTP — above the {tp_limit:.1f} dBTP headroom guideline but not clipping "
+            f"(<= 0.0 dBTP): fine for playback, minor inter-sample overshoot risk after "
+            f"{'lossy encoding' if target == 'distrokid' else 'CDJ/DAC reconstruction or later lossy encoding'}"
+        )
+    else:
+        tp_detail = (
+            f"{ebu.true_peak_db:+.2f} dBTP — inter-sample peaks exceed 0.0 dBTP (real clipping on DAC / lossy playback); "
+            f"engineering guideline <= {tp_limit:.1f} dBTP"
+        )
 
     gate_details: list[dict] = [
         {
             "id": "true_peak_within_ceiling",
             "label": tp_label,
             "passed": tp_ok,
-            "status": "pass" if tp_ok else "fail",
+            "status": tp_tier,
             "applicable": True,
             "detail": tp_detail,
         },
@@ -825,10 +1064,15 @@ def check_release_readiness(
     ]
 
     run_codecs = bool(check_codecs and target == "distrokid")
+    if run_codecs:
+        encoder_choices, probe_err = probe_streaming_encoders(cancel_token=get_active_cancel_token())
+    else:
+        encoder_choices, probe_err = {key: None for key, *_ in STREAMING_CODECS}, None
     base_rel: dict = {
         "file": str(p),
         "target": target,
         "tp_ceiling_dbtp": tp_limit,
+        "true_peak_tier": tp_tier,
         "duration_s": dur_s,
         "ebur128": ebu.to_dict(),
         "clipped_samples": clipped_samples,
@@ -843,6 +1087,11 @@ def check_release_readiness(
         "codecs_checked": False,
         "codecs_pending": False,
         "codec_roundtrip_tp_dbtp": {key: None for key, *_ in STREAMING_CODECS},
+        # ffmpeg encoder actually used per codec key (None = not run: club / --no-codecs / no eligible encoder)
+        "codec_encoders_used": {
+            key: (choice[0] if choice is not None else None) for key, choice in encoder_choices.items()
+        },
+        "codec_encoder_probe_error": probe_err,
         "streaming_normalization": streaming_norm,
         "checks": checks,
         "gate_details": gate_details,
@@ -861,7 +1110,7 @@ def check_release_readiness(
     if run_codecs:
         if progress_cb:
             progress_cb(50, "Testing AAC 256k, Ogg Vorbis 160k & Opus 160k in parallel...")
-        codec_tps = run_streaming_codec_checks(p)
+        codec_tps = run_streaming_codec_checks(p, encoders=encoder_choices)
         return apply_codec_results(base_rel, codec_tps, pending_keys=set(), run_codecs=True)
 
     return apply_codec_results(
