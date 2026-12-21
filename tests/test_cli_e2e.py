@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 import numpy as np
 from typer.testing import CliRunner
@@ -14,21 +15,23 @@ from dropcheck.core.io import write_pcm24_wav
 
 SR = 48000
 runner = CliRunner()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def test_cli_version_flags_and_help():
     for flag in ("--version", "-V", "version"):
         r = runner.invoke(app, [flag])
         assert r.exit_code == 0, (flag, r.output)
-        assert f"dropcheck {__version__}" in r.stdout
+        assert f"dropcheck {__version__}" in _ANSI_RE.sub("", r.stdout)
 
     r_help = runner.invoke(app, ["--help"])
     assert r_help.exit_code == 0
-    assert "--version" in r_help.stdout and "-V" in r_help.stdout
+    help_plain = _ANSI_RE.sub("", r_help.stdout)
+    assert "--version" in help_plain and "-V" in help_plain
 
     r_noargs = runner.invoke(app, [])
     assert r_noargs.exit_code == 2
-    assert "Usage:" in r_noargs.output
+    assert "Usage:" in _ANSI_RE.sub("", r_noargs.output)
 
     r_grid = runner.invoke(app, ["grid", "142.0"])
     assert r_grid.exit_code == 0
