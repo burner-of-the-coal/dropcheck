@@ -180,6 +180,42 @@ def generate_prescriptions(audit: dict) -> list[dict[str, str]]:
                 plain_english=plain_w,
             ))
 
+        if ph.get("gliding_kick_tail") is True and ph.get("beats_analyzed", 0) > 0:
+            glide_val = ph.get("kick_glide_hz_per_100ms")
+            if glide_val is not None:
+                glide_dir = "downward" if float(glide_val) < 0.0 else "upward"
+                glide_meas = f"{float(glide_val):+.1f} Hz / 100 ms ({glide_dir})"
+                glide_plain = (
+                    f"Your kick tail pitch is still gliding steeply ({float(glide_val):+.1f} Hz per 100 ms) across "
+                    f"the 80 ms handoff window, so its phase relative to {note} ({f0:.1f} Hz) shifts continuously."
+                )
+            else:
+                glide_meas = "steep kick-tail pitch glide detected"
+                glide_plain = (
+                    f"Your kick tail pitch is gliding steeply across the 80 ms handoff window, so its phase "
+                    f"relative to {note} ({f0:.1f} Hz) shifts continuously."
+                )
+            items.append(Prescription(
+                severity="INFO",
+                category="phase",
+                target="Kick + Bass (Gliding Tail)",
+                measurement=(
+                    f"Gliding kick tail: {glide_meas} across [bnd, bnd+80 ms]; "
+                    f"80 ms coherent sum = {ho_db:+.2f} dB, fixed {note} ({f0:.1f} Hz) boundary angle = {signed_deg:+.1f} deg"
+                ),
+                action=(
+                    f"Trust the 80 ms coherent sum ({ho_db:+.2f} dB) and a blind ear check rather than chasing a fixed "
+                    f"boundary phase angle ({signed_deg:+.1f} deg). Compare Original, Delay Nudge, Polarity Flip (180 deg), "
+                    "and All-Pass phase rotation at identical gain and verify by ear."
+                ),
+                title="Gliding kick tail — trust 80 ms sum and blind ear check",
+                plain_english=(
+                    f"{glide_plain} Do not chase a fixed 0° boundary angle ({signed_deg:+.1f}°); trust the 80 ms "
+                    f"coherent sum ({ho_db:+.2f} dB) and audition Original, Delay Nudge, Polarity Flip, and All-Pass "
+                    "rotation blind by ear."
+                ),
+            ))
+
         sub_st = ph.get("sub_stereo") or {}
         sm = sub_st.get("side_to_mid_db")
         if sm is not None and sm > -30.0:

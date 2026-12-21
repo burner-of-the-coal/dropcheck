@@ -29,9 +29,22 @@ from dropcheck.core.beatgrid import tempo_grid_ms
 from dropcheck.core.blind_ab import create_blind_session, reveal_blind_session
 from dropcheck.core.cancel import CancelToken, JobCancelledError, bind_cancel_token, is_pid_alive
 from dropcheck.core.diff import diff_audits
-from dropcheck.core.io import DEFAULT_SR, write_pcm24_wav
+from dropcheck.core.io import DEFAULT_SR, load_audio, write_pcm24_wav
 from dropcheck.core.master_qc import check_release_readiness
+from dropcheck.core.phase import render_kb_audition_buffers
 from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit, run_quick_master_check
+from dropcheck.core.ref_packs import (
+    CorruptRefPacksError,
+    IncompatibleRefPacksVersionError,
+    InvalidRefPackFolderError,
+    InvalidRefPackNameError,
+    RefPackExistsError,
+    RefPackNotFoundError,
+    add_ref_pack,
+    list_ref_packs,
+    remove_ref_pack,
+    resolve_ref_pack,
+)
 from dropcheck.core.workspace import WorkspaceStore, is_master_stale, sanitize_json
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -115,6 +128,7 @@ class IngestPayload(BaseModel):
     stems_dir: Optional[str] = None
     premaster_path: Optional[str] = None
     refs_dir: Optional[str] = None
+    ref_pack: Optional[str] = None
     label: Optional[str] = None
     bpm: Optional[float] = None
     key: Optional[str] = None
@@ -126,6 +140,13 @@ class IngestPayload(BaseModel):
     limiter_ceiling: float = 0.0
     source: str = "ingest"
     async_job: bool = False
+
+
+class RefPackCreatePayload(BaseModel):
+    name: str
+    folder: str
+    overwrite: bool = False
+    notes: Optional[str] = None
 
 
 class AutoAbPayload(BaseModel):
@@ -158,6 +179,29 @@ def _resolve_optional_path(raw: str | None) -> Path | None:
     if not p.exists():
         raise HTTPException(status_code=400, detail=f"Path not found: {p}")
     return p
+
+
+def _resolve_web_ref_pack(
+    ref_pack: str | None,
+    refs_dir_path: Path | None,
+    ref_paths: list[Path],
+) -> tuple[Path | None, str | None]:
+    """Resolve optional `ref_pack`, rejecting conflicts with uploaded/local refs or broken/missing packs."""
+    pack_name = (ref_pack or "").strip() or None
+    if pack_name is None:
+        return refs_dir_path, None
+    if refs_dir_path is not None or bool(ref_paths):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot combine ref_pack with uploaded reference files or local refs_dir; choose one.",
+        )
+    try:
+        resolved_dir = resolve_ref_pack(pack_name)
+    except RefPackNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (InvalidRefPackFolderError, CorruptRefPacksError, IncompatibleRefPacksVersionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return resolved_dir, pack_name
 
 
 def _parse_optional_float(raw: str | float | None) -> float | None:
@@ -573,6 +617,41 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/ref-packs")
+    def api_list_ref_packs() -> dict:
+        try:
+            packs = list_ref_packs()
+        except (CorruptRefPacksError, IncompatibleRefPacksVersionError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return _sanitize_json({"packs": packs, "count": len(packs)})
+
+    @app.post("/api/ref-packs")
+    def api_create_ref_pack(payload: RefPackCreatePayload) -> dict:
+        try:
+            pack = add_ref_pack(
+                payload.name,
+                payload.folder,
+                overwrite=payload.overwrite,
+                notes=payload.notes,
+            )
+        except (InvalidRefPackNameError, InvalidRefPackFolderError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RefPackExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (CorruptRefPacksError, IncompatibleRefPacksVersionError, TimeoutError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return _sanitize_json(pack)
+
+    @app.delete("/api/ref-packs/{name}")
+    def api_delete_ref_pack(name: str) -> dict:
+        try:
+            removed = remove_ref_pack(name)
+        except RefPackNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (CorruptRefPacksError, IncompatibleRefPacksVersionError, TimeoutError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return _sanitize_json({"removed": True, **removed})
+
     @app.post("/api/quick")
     async def api_quick(
         target: str = Form("distrokid"),
@@ -582,6 +661,7 @@ def create_app(
         async_job: bool = Form(False),
         master_path: Optional[str] = Form(None),
         refs_dir: Optional[str] = Form(None),
+        ref_pack: Optional[str] = Form(None),
         master_file: Optional[UploadFile] = File(None),
         ref_files: list[UploadFile] = File(default=[]),
     ) -> dict:
@@ -604,9 +684,10 @@ def create_app(
                     for uf in ref_files:
                         if uf.filename:
                             rps.append(_save_upload_sync(uf, up_refs, "ref.wav"))
-                return mp, rd, rps
+                eff_rd, active_pack = _resolve_web_ref_pack(ref_pack, rd, rps)
+                return mp, eff_rd, rps, active_pack
 
-            m_p, r_dir, r_paths = await asyncio.to_thread(_stage_files)
+            m_p, r_dir, r_paths, active_pack = await asyncio.to_thread(_stage_files)
             bpm_val = _parse_optional_float(bpm)
 
             def _work(
@@ -614,11 +695,20 @@ def create_app(
                 partial_cb: Optional[Callable[[dict], None]] = None,
             ) -> dict:
                 try:
-                    return run_quick_master_check(
+                    def _wrapped_partial(p_data: dict) -> None:
+                        if partial_cb is not None:
+                            if active_pack is not None:
+                                p_data = {**p_data, "ref_pack": active_pack}
+                            partial_cb(p_data)
+
+                    rep = run_quick_master_check(
                         m_p, target=target, bpm=bpm_val, drop_bars=drop_bars,
                         refs_dir=r_dir, ref_paths=r_paths or None, check_codecs=check_codecs,
-                        progress_cb=progress_cb, partial_cb=partial_cb,
+                        progress_cb=progress_cb, partial_cb=_wrapped_partial if partial_cb is not None else None,
                     )
+                    if active_pack is not None:
+                        rep["ref_pack"] = active_pack
+                    return rep
                 finally:
                     shutil.rmtree(req_dir, ignore_errors=True)
 
@@ -662,28 +752,61 @@ def create_app(
             bpm_val = _parse_optional_float(bpm)
             hf_val = _parse_optional_float(handoff_frac)
             dbar_val = _parse_optional_int(drop_bar)
+            if bpm_val is not None and (not math.isfinite(bpm_val) or bpm_val <= 0.0):
+                raise HTTPException(status_code=400, detail=f"bpm must be positive, got {bpm_val}")
+            if dbar_val is not None and dbar_val < 1:
+                raise HTTPException(status_code=400, detail=f"drop_bar must be >= 1, got {dbar_val}")
+            if drop_bars < 1:
+                raise HTTPException(status_code=400, detail=f"drop_bars must be >= 1, got {drop_bars}")
 
             def _work(
                 progress_cb: Optional[Callable[[int, str], None]] = None,
                 _partial_cb: Optional[Callable[[dict], None]] = None,
             ) -> dict:
                 try:
+                    def _kb_progress(pct: int, stage: str) -> None:
+                        if progress_cb is not None:
+                            progress_cb(min(86, int(pct)), stage)
+
                     rep = run_kb_check(
                         k_p, b_p, bpm=bpm_val, key=(key or "").strip() or None,
                         drop_bar=dbar_val, drop_bars=drop_bars,
                         refs_dir=r_dir, bass_style=bass_style, handoff_frac=hf_val,
-                        include_waveform=True, include_preview_buffers=True,
-                        progress_cb=progress_cb,
+                        include_waveform=True, include_preview_buffers=False,
+                        progress_cb=_kb_progress,
                     )
-                    bufs = rep.pop("_preview_buffers", None)
+                    if progress_cb is not None:
+                        progress_cb(90, "Rendering Original, Delay Nudge, Polarity Flip & All-Pass audition loops...")
+                    win = rep.get("window") or {}
+                    if win.get("mode") == "full_clip":
+                        k_win = load_audio(k_p, sr=DEFAULT_SR)
+                        b_win = load_audio(b_p, sr=DEFAULT_SR)
+                    else:
+                        w_start = float(win.get("start_s", 0.0))
+                        w_dur = float(win.get("dur_s", 0.0))
+                        k_win = load_audio(
+                            k_p, sr=DEFAULT_SR, start_s=w_start, dur_s=w_dur if w_dur > 0.0 else None
+                        )
+                        b_win = load_audio(
+                            b_p, sr=DEFAULT_SR, start_s=w_start, dur_s=w_dur if w_dur > 0.0 else None
+                        )
+                    ph = rep["phase"]
+                    bufs = render_kb_audition_buffers(
+                        k_win,
+                        b_win,
+                        bpm=rep["bpm"],
+                        fix_nudge_ms=ph["fix_nudge_ms"],
+                        fix_shift_deg=ph["fix_shift_deg"],
+                        f0_hz=ph["primary_f0_hz"],
+                        sr=DEFAULT_SR,
+                        n_bars=2,
+                    )
                     if isinstance(bufs, dict) and bufs:
                         pid = f"kbp_{uuid.uuid4().hex[:8]}"
                         pdir = temp_root / pid
                         pdir.mkdir(parents=True, exist_ok=True)
-                        track_urls: dict[str, str] = {}
                         for name, arr in bufs.items():
                             write_pcm24_wav(pdir / f"{name}.wav", arr, sr=DEFAULT_SR)
-                            track_urls[name] = f"/api/kb/{pid}/audio/{name}"
                         with state_lock:
                             kb_previews[pid] = pdir
                             kb_preview_order.append(pid)
@@ -692,10 +815,49 @@ def create_app(
                                 old_dir = kb_previews.pop(old_pid, None)
                                 if old_dir:
                                     shutil.rmtree(old_dir, ignore_errors=True)
+                        nudge_ms = float(ph["fix_nudge_ms"])
+                        shift_deg = float(ph["fix_shift_deg"])
+                        f0_val = float(ph["primary_f0_hz"])
                         rep["preview"] = {
                             "session_id": pid,
-                            "fix_nudge_ms": rep["phase"]["fix_nudge_ms"],
-                            "tracks": track_urls,
+                            "fix_nudge_ms": ph["fix_nudge_ms"],
+                            "fix_shift_deg": ph["fix_shift_deg"],
+                            "primary_f0_hz": ph["primary_f0_hz"],
+                            "tracks": {
+                                "original": f"/api/kb/{pid}/audio/original",
+                                "fixed": f"/api/kb/{pid}/audio/fixed",
+                                "kick": f"/api/kb/{pid}/audio/kick",
+                                "bass": f"/api/kb/{pid}/audio/bass",
+                            },
+                            "candidates": {
+                                "original": {
+                                    "track": "original",
+                                    "label": "Original",
+                                    "url": f"/api/kb/{pid}/audio/original",
+                                    "description": "Unmodified Kick + Bass sum (reference baseline)",
+                                },
+                                "delay_nudge": {
+                                    "track": "delay_nudge",
+                                    "label": f"Delay Nudge ({nudge_ms:+.2f} ms)",
+                                    "url": f"/api/kb/{pid}/audio/delay_nudge",
+                                    "fix_nudge_ms": ph["fix_nudge_ms"],
+                                    "description": "Pure-linear time delay shift on bass stem",
+                                },
+                                "polarity_flip": {
+                                    "track": "polarity_flip",
+                                    "label": "Polarity Flip (180°)",
+                                    "url": f"/api/kb/{pid}/audio/polarity_flip",
+                                    "description": "Pure-linear -1.0 sign inversion on bass stem",
+                                },
+                                "allpass": {
+                                    "track": "allpass",
+                                    "label": f"All-Pass ({shift_deg:+.1f}° @ {f0_val:.1f} Hz)",
+                                    "url": f"/api/kb/{pid}/audio/allpass",
+                                    "fix_shift_deg": ph["fix_shift_deg"],
+                                    "f0_hz": ph["primary_f0_hz"],
+                                    "description": "Pure-linear flat-magnitude (|H(f)| = 1.0) all-pass phase rotation at f0",
+                                },
+                            },
                         }
                     return rep
                 finally:
@@ -718,9 +880,12 @@ def create_app(
         if not pdir or not pdir.exists():
             raise HTTPException(status_code=404, detail="Preview session expired")
         safe = track.strip().lower()
-        if safe not in ("original", "fixed", "kick", "bass"):
+        if safe not in ("original", "fixed", "delay_nudge", "polarity_flip", "allpass", "kick", "bass"):
             raise HTTPException(status_code=400, detail=f"Invalid preview track: {track}")
-        fp = pdir / f"{safe}.wav"
+        fname = "delay_nudge.wav" if safe == "fixed" else f"{safe}.wav"
+        fp = pdir / fname
+        if safe == "fixed" and not fp.exists():
+            fp = pdir / "fixed.wav"
         if not fp.exists():
             raise HTTPException(status_code=404, detail="Preview WAV not found")
         return FileResponse(str(fp), media_type="audio/wav", filename=f"kb_{safe}.wav")
@@ -742,6 +907,7 @@ def create_app(
         master_path: Optional[str] = Form(None),
         premaster_path: Optional[str] = Form(None),
         refs_dir: Optional[str] = Form(None),
+        ref_pack: Optional[str] = Form(None),
         stem_files: list[UploadFile] = File(default=[]),
         ref_files: list[UploadFile] = File(default=[]),
         master_file: Optional[UploadFile] = File(None),
@@ -775,13 +941,14 @@ def create_app(
                     for uf in ref_files:
                         if uf.filename:
                             rps.append(_save_upload_sync(uf, up_refs, "ref.wav"))
+                eff_rd, active_pack = _resolve_web_ref_pack(ref_pack, rd, rps)
                 if not sd and not mp:
                     raise HTTPException(status_code=400, detail="Provide at least stems (files/folder) or a master file.")
                 persist_master = None if uploaded_master else mp
                 persist_stems = None if uploaded_stems else sd
-                return sd, mp, pp, rd, rps, persist_master, persist_stems
+                return sd, mp, pp, eff_rd, rps, active_pack, persist_master, persist_stems
 
-            s_dir, m_p, pre_p, r_dir, r_paths, persist_master, persist_stems = await asyncio.to_thread(_stage_files)
+            s_dir, m_p, pre_p, r_dir, r_paths, active_pack, persist_master, persist_stems = await asyncio.to_thread(_stage_files)
 
             role_overrides: dict[str, str] | None = None
             if stem_roles and stem_roles.strip():
@@ -809,6 +976,8 @@ def create_app(
                         profile=profile, limiter_gain_db=lg_val, limiter_ceiling_db=limiter_ceiling,
                         progress_cb=progress_cb,
                     )
+                    if active_pack is not None:
+                        rep["ref_pack"] = active_pack
                     inferred = (label or "").strip() or (m_p.stem if m_p else (s_dir.name if s_dir else ""))
                     entry = workspace.append_snapshot(
                         rep,
@@ -845,6 +1014,7 @@ def create_app(
         s_dir = _resolve_optional_path(payload.stems_dir)
         pre_p = _resolve_optional_path(payload.premaster_path)
         r_dir = _resolve_optional_path(payload.refs_dir)
+        r_dir, active_pack = _resolve_web_ref_pack(payload.ref_pack, r_dir, [])
         if not m_p and not s_dir:
             raise HTTPException(status_code=400, detail="Provide at least master_path or stems_dir.")
         if m_p is not None and not m_p.is_file():
@@ -871,6 +1041,8 @@ def create_app(
                 limiter_ceiling_db=payload.limiter_ceiling,
                 progress_cb=progress_cb,
             )
+            if active_pack is not None:
+                rep["ref_pack"] = active_pack
             entry = workspace.append_snapshot(
                 rep,
                 label=payload.label,

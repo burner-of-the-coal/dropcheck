@@ -27,6 +27,7 @@ from dropcheck.core.master_qc import (
     parse_ffmpeg_audio_encoders,
     select_streaming_encoders,
 )
+from dropcheck.core.ref_packs import inspect_ref_packs_readonly
 from dropcheck.core.workspace import (
     DEFAULT_WORKSPACE_DIR,
     INDEX_VERSION,
@@ -65,6 +66,20 @@ _SNAPSHOT_FILES_NOTE = (
 _NEWER_VERSION_NOTE = (
     "doctor did not modify the workspace. Upgrade dropcheck to open this newer workspace version "
     "(WorkspaceStore will NOT quarantine a newer-version index.json)."
+)
+
+_REF_PACKS_CORRUPT_NOTE = (
+    "doctor did not modify ref_packs.json. Fix or remove the corrupt file (back it up first if needed); "
+    "dropcheck will NOT silently treat a corrupt ref_packs.json as empty."
+)
+
+_REF_PACKS_NEWER_VERSION_NOTE = (
+    "doctor did not modify ref_packs.json. Upgrade dropcheck to read or edit this newer ref_packs.json schema version."
+)
+
+_REF_PACKS_BROKEN_NOTE = (
+    "doctor did not modify ref_packs.json. Restore the missing/empty reference folder(s) on disk, "
+    "or remove/re-add the affected pack(s)."
 )
 
 
@@ -417,6 +432,40 @@ def check_workspace_state(ws: Path) -> CheckResult:
     )
 
 
+# --------------------------------------------------------------------------- ref_packs
+
+
+def check_ref_packs(ref_packs_path: Path | str | None = None) -> CheckResult:
+    """Validate user-owned reference packs store (`ref_packs.json`) strictly read-only.
+
+    Never creates `~/.dropcheck`, `ref_packs.json`, or lockfiles, and never modifies or quarantines
+    corrupt or newer-version files.
+    """
+    info = inspect_ref_packs_readonly(store_path=ref_packs_path)
+    state = info["state"]
+    if state == "absent":
+        return _res("ref_packs", PASS, f"no reference packs configured yet ({info['path']} not present; optional)")
+    if state == "incompatible_version":
+        return _res("ref_packs", FAIL, info["error"], _REF_PACKS_NEWER_VERSION_NOTE)
+    if state == "corrupt":
+        return _res("ref_packs", FAIL, info["error"], _REF_PACKS_CORRUPT_NOTE)
+    if state == "warn":
+        broken = info["broken_packs"]
+        preview = ", ".join(f"{p['name']} ({p['status']})" for p in broken[:5])
+        extra = f" (+{len(broken) - 5} more)" if len(broken) > 5 else ""
+        return _res(
+            "ref_packs",
+            WARN,
+            f"ref_packs.json has {len(broken)}/{info['pack_count']} pack(s) with folder issues: {preview}{extra}",
+            _REF_PACKS_BROKEN_NOTE,
+        )
+    pack_count = int(info["pack_count"])
+    if pack_count == 0:
+        return _res("ref_packs", PASS, "ref_packs.json readable (0 reference pack(s))")
+    total_tracks = sum(int(p["audio_count"]) for p in info["packs"])
+    return _res("ref_packs", PASS, f"ref_packs.json readable ({pack_count} pack(s), {total_tracks} audio file(s))")
+
+
 # --------------------------------------------------------------------------- port
 
 
@@ -480,7 +529,11 @@ def check_port(port: int, host: str = STUDIO_HOST) -> CheckResult:
 # --------------------------------------------------------------------------- orchestration
 
 
-def run_doctor(workspace: Path | str | None = None, port: int = DEFAULT_PORT) -> dict[str, Any]:
+def run_doctor(
+    workspace: Path | str | None = None,
+    port: int = DEFAULT_PORT,
+    ref_packs_path: Path | str | None = None,
+) -> dict[str, Any]:
     ws = Path(workspace).expanduser() if workspace else DEFAULT_WORKSPACE
     exe, ffmpeg_res = _locate_ffmpeg()
     checks: list[CheckResult] = [check_python(), ffmpeg_res, *check_encoders(exe)]
@@ -490,6 +543,7 @@ def run_doctor(workspace: Path | str | None = None, port: int = DEFAULT_PORT) ->
         checks.append(_res("workspace_state", SKIP, "not checked: workspace directory check failed"))
     else:
         checks.append(check_workspace_state(ws))
+    checks.append(check_ref_packs(ref_packs_path))
     checks.append(check_port(port))
 
     counts = {s: sum(c.status == s for c in checks) for s in (PASS, WARN, FAIL, SKIP)}

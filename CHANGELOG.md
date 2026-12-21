@@ -2,6 +2,21 @@
 
 All notable changes to `dropcheck` are documented in this file.
 
+## [0.7.0] - 2026-12-21
+
+### Added
+- **Gliding Kick Tail Detection & Tab 3 Multi-Fix Live Audition (`phase.py`, `prescriptions.py`, `web/app.py`, `web/static/*`)**:
+  - Added `measure_kick_tail_glide()` (wrap-free, beat-phase-invariant lag-1 analytic phasor across `[bnd, bnd+80 ms]` inside an adaptive H2-suppressing sub-band with energy/share/scatter gates; returns `None` on silent/noisy tails) plus `gliding_kick_tail` and `kick_glide_hz_per_100ms` fields on `PhaseDiagnostic` (`15.0 Hz/100ms` threshold) and an honest `INFO` prescription advising producers to trust `handoff_cancel_80ms_db` + blind ear check over fixed boundary angle.
+  - Added `design_allpass_phase_rotator()` (two cascaded 1st-order real causal all-pass SOS sections with unity magnitude `|H(f)| == 1.0` across 0..Nyquist), `apply_allpass_phase_rotation()`, and `render_kb_audition_buffers()`, upgrading Studio Tab 3 (`/api/kb`, `#kb-audition`) to click-free 10 ms crossfade A/B auditioning of 4 pure-linear candidates (`Original`, `Delay Nudge`, `Polarity Flip 180°`, `All-Pass @ f0`) plus `Kick`/`Bass` solos (`Keys 1–6`, `Space`) at one shared linear gain with custom `#dc-tooltip` popovers.
+- **EP / Album Mastering Consistency Mode (`album.py`, `cli/main.py`, `mcp/server.py`)**:
+  - Added `analyze_album()`, `album_exit_code()`, `dropcheck album <folder>` (`--profile distrokid|club`, `--codecs/--no-codecs`, `--json PATH|-`), and the `check_album` MCP tool. Compares every audio track in a folder strictly against the folder's own median (zero genre curves) across `lufs_i` (`±2.0 LU`), `plr_db` (`±2.5 dB`), `true_peak_dbtp` (`±1.5 dB`), `sub_share_db` (`±3.0 dB`), `hi_minus_low_db` (`±4.0 dB`), and `sub_mono_tier`, while aggregating per-track Release QC, surfacing corrupt/unreadable tracks and digital silence explicitly, handling 1- and 2-track folders honestly, and enforcing `ear_check_required: true`.
+- **User-Owned Reference Packs (`ref_packs.py`, `doctor.py`, `cli/main.py`, `web/app.py`, `web/static/*`)**:
+  - Added atomic (`tmp` + `fsync` + `os.replace`), cross-platform locked (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows — zero silent no-op locks) local store (`~/.dropcheck/ref_packs.json`, overridable via `DROPCHECK_REF_PACKS_PATH`) for named pointers to the user's own reference folders (`REF_PACKS_VERSION = 1`, zero built-in genre curves, explicit corrupt/newer-version errors without silent resets or mutation).
+  - Added `dropcheck refs add/list/remove` (`--overwrite`, `--notes`, `--json PATH|-`) and `--ref-pack <name>` across `release`, `audit`, `kb`, and `watch` (explicit exit `2` on `--refs` + `--ref-pack` conflicts; explicit exit `1` on missing/empty/corrupt packs; Rich `Text`/`Text.assemble` safe under `FORCE_COLOR=1` and Windows bracket/backslash paths).
+  - Added localhost-guarded Studio endpoints (`GET /api/ref-packs`, `POST /api/ref-packs`, `DELETE /api/ref-packs/{name}`), `ref_pack` support with strict conflict/error handling in `/api/quick`, `/api/audit`, and `/api/ingest`, and Studio Tab 1 & Tab 4 Reference Pack selector + slide-out manager drawer using custom `#dc-tooltip` (`data-tip`) only.
+  - Added strictly read-only `ref_packs` check to `dropcheck doctor` (`PASS` absent/healthy, `WARN` missing/empty/unreadable pack folders naming affected packs, `FAIL` corrupt/newer-version without creating dirs/lockfiles or mutating files).
+- **README Hero Screenshots & Documentation (`README.md`)**: Embedded Studio Tab 3 (Kick+Bass Phase Microscope) and Tab 2 (Blind A/B Room) hero screenshots and documented Gliding Kick Tail + Multi-Fix Audition, `dropcheck album`, and `dropcheck refs` / `--ref-pack`.
+
 ## [0.6.2] - 2026-12-21
 
 ### Fixed

@@ -59,6 +59,21 @@
           </div>
         </div>
 
+        <div class="ref-pack-bar" data-ref-pack-bar="quick">
+          <div class="ref-pack-label">
+            <label for="quick-ref-pack">Saved Reference Pack (your local folders)</label>
+            <button type="button" class="tip" data-tip="Pick a named local folder of your own reference tracks saved via Manage Packs or `dropcheck refs add`. Zero built-in genre curves — ear check always required." aria-label="Reference pack info">?</button>
+          </div>
+          <div class="ref-pack-controls">
+            <select id="quick-ref-pack" name="ref_pack" class="ref-pack-select" aria-label="Quick Master Reference Pack">
+              <option value="">None (use dropped files or no refs)</option>
+            </select>
+            <button type="button" class="btn secondary sm js-ref-pack-refresh" data-tip="Reload saved reference packs from ~/.dropcheck/ref_packs.json">Refresh</button>
+            <button type="button" class="btn secondary sm js-ref-pack-manage" data-tip="Add or remove named local folders of your own reference tracks">Manage Packs</button>
+          </div>
+          <div id="quick-ref-pack-msg" class="ref-pack-msg hidden" role="status"></div>
+        </div>
+
         <details class="adv">
           <summary>Advanced options &amp; local file paths</summary>
           <div class="field-row">
@@ -190,8 +205,8 @@
       <form id="kb-form" class="card form-grid">
         <div class="card-head">
           <div>
-            <h3>Kick &amp; Bass Phase Microscope — Measure &amp; Hear the Fix Live</h3>
-            <p class="hero-sub">Drop your solo Kick and solo Bass bounces. dropcheck measures the exact transition phase, calculates the ms nudge, and lets you A/B listen to Original vs. Phase-Fixed right here.</p>
+            <h3>Kick &amp; Bass Phase Microscope — Measure &amp; Audition Multi-Fix Candidates</h3>
+            <p class="hero-sub">Drop your solo Kick and solo Bass bounces. dropcheck measures the transition phase, detects gliding kick tails, and lets you A/B compare Original, Delay Nudge, Polarity Flip (180°), and All-Pass phase rotation at identical linear gain — ear check required.</p>
           </div>
           <div class="seg-group" id="kb-style-seg">
             <button type="button" class="seg-btn active" data-val="rolling_16th">Rolling 16th (Psy / Hard Techno)</button>
@@ -241,19 +256,25 @@
       <div id="kb-results" class="hidden">
         <div class="kpi-grid" id="kb-kpis"></div>
 
-        <!-- Live Phase-Fix Audition Deck -->
+        <!-- Live Multi-Fix Audition Deck (4 Pure-Linear Candidates + Solos) -->
         <div id="kb-audition" class="audition-bar hidden">
-          <div>
-            <strong>Hear the Fix Live (Identical Linear Gain — Zero Artificial Boost)</strong>
-            <div class="hint" style="margin-top:2px">Keys <strong>1</strong> Original · <strong>2</strong> Phase-Fixed · <strong>3</strong> Kick · <strong>4</strong> Bass · <strong>Space</strong> Play/Pause · 10ms click-free switch</div>
+          <div class="audition-head">
+            <div>
+              <strong>Live Multi-Fix Audition — Identical Linear Gain, Zero EQ Coloration (Ear Check Required)</strong>
+              <div class="hint" style="margin-top:2px">Keys <strong>1</strong> Original · <strong>2</strong> Delay Nudge · <strong>3</strong> Polarity Flip (180°) · <strong>4</strong> All-Pass @ f0 · <strong>5</strong> Kick · <strong>6</strong> Bass · <strong>Space</strong> Play/Pause · 10ms click-free switch</div>
+            </div>
+            <button type="button" class="btn secondary sm" id="kb-aud-stop" data-tip="Stop audition playback">■ Stop</button>
           </div>
-          <div class="audition-btns">
-            <button type="button" class="aud-btn" data-kb-track="original">[1] ▶ Original K+B</button>
-            <button type="button" class="aud-btn fixed" data-kb-track="fixed" id="kb-aud-fixed">[2] ▶ Phase-Fixed K+B</button>
-            <button type="button" class="aud-btn" data-kb-track="kick">[3] Kick Solo</button>
-            <button type="button" class="aud-btn" data-kb-track="bass">[4] Bass Solo</button>
-            <button type="button" class="btn secondary sm" id="kb-aud-stop">■ Stop</button>
+          <div class="audition-btns" role="group" aria-label="Kick and bass multi-fix audition candidates">
+            <button type="button" class="aud-btn" data-kb-track="original" id="kb-aud-original" data-tip="Unmodified Kick + Bass sum at the shared linear reference gain">[1] ▶ Original</button>
+            <button type="button" class="aud-btn fixed candidate-delay" data-kb-track="delay_nudge" id="kb-aud-delay" data-tip="Pure-linear circular time delay shift on bass using the measured ms nudge (zero EQ coloration)">[2] ▶ Delay Nudge</button>
+            <button type="button" class="aud-btn candidate-polarity" data-kb-track="polarity_flip" id="kb-aud-polarity" data-tip="Pure-linear -1.0 polarity inversion (180°) on bass stem (zero EQ coloration)">[3] ▶ Polarity Flip (180°)</button>
+            <button type="button" class="aud-btn candidate-allpass" data-kb-track="allpass" id="kb-aud-allpass" data-tip="Pure-linear unity-magnitude (|H(f)| = 1.0) all-pass phase rotation at f0 — rotates sub phase with zero EQ coloration">[4] ▶ All-Pass @ f0</button>
+            <span class="audition-sep" aria-hidden="true"></span>
+            <button type="button" class="aud-btn solo" data-kb-track="kick" id="kb-aud-kick" data-tip="Solo Kick stem at the same shared linear gain">[5] Kick Solo</button>
+            <button type="button" class="aud-btn solo" data-kb-track="bass" id="kb-aud-bass" data-tip="Solo Bass stem at the same shared linear gain">[6] Bass Solo</button>
           </div>
+          <div class="audition-note hint">All 4 candidates share one identical linear gain factor with zero limiting or EQ coloration. Measurements detect phase physics — always verify which candidate translates cleanly by ear.</div>
         </div>
 
         <div class="card">
@@ -326,6 +347,21 @@
           <div class="field"><label>Key (auto if blank — e.g. Gm, G1)</label><input type="text" name="key" placeholder="auto" /></div>
         </div>
 
+        <div class="ref-pack-bar" data-ref-pack-bar="audit">
+          <div class="ref-pack-label">
+            <label for="audit-ref-pack">Saved Reference Pack (your local folders)</label>
+            <button type="button" class="tip" data-tip="Compare your stem audit against a named local folder of your own reference tracks. Do not combine with dropped reference files or local refs_dir." aria-label="Audit reference pack info">?</button>
+          </div>
+          <div class="ref-pack-controls">
+            <select id="audit-ref-pack" name="ref_pack" class="ref-pack-select" aria-label="Stem Audit Reference Pack">
+              <option value="">None (use dropped files or no refs)</option>
+            </select>
+            <button type="button" class="btn secondary sm js-ref-pack-refresh" data-tip="Reload saved reference packs from ~/.dropcheck/ref_packs.json">Refresh</button>
+            <button type="button" class="btn secondary sm js-ref-pack-manage" data-tip="Add or remove named local folders of your own reference tracks">Manage Packs</button>
+          </div>
+          <div id="audit-ref-pack-msg" class="ref-pack-msg hidden" role="status"></div>
+        </div>
+
         <details class="adv">
           <summary>Advanced DSP options (Premaster, Limiter Gain, Drop Bar, local paths)</summary>
           <div class="field-row" style="margin-bottom:10px">
@@ -394,6 +430,39 @@
       </div>
     </section>
   </main>
+
+  <!-- SLIDE-OUT REFERENCE PACKS DRAWER -->
+  <div id="rp-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="rp-drawer" class="drawer hidden" aria-label="User-Owned Reference Packs">
+    <div class="card-head">
+      <h3>Your Reference Packs</h3>
+      <button id="rp-close" class="btn secondary sm" type="button">Close</button>
+    </div>
+    <p class="hint" style="margin-bottom:12px">Register local folders of your own reference tracks (stored in <code>~/.dropcheck/ref_packs.json</code>). Zero built-in genre curves — measurements compare only against your references, and ear checks are always required.</p>
+    <div id="rp-drawer-error" class="inline-alert err hidden" role="alert"></div>
+    <form id="rp-add-form" class="form-grid" style="gap:10px;margin-bottom:16px">
+      <div class="field">
+        <label for="rp-name">Pack Name</label>
+        <input id="rp-name" type="text" name="name" placeholder="e.g. psy-club" required />
+      </div>
+      <div class="field">
+        <label for="rp-folder">Local Folder Path</label>
+        <input id="rp-folder" type="text" name="folder" placeholder="/path/to/your/refs/" required />
+      </div>
+      <div class="field">
+        <label for="rp-notes">Notes (optional)</label>
+        <input id="rp-notes" type="text" name="notes" placeholder="e.g. 142 BPM club masters" />
+      </div>
+      <div class="actions">
+        <button type="submit" class="btn primary sm">Save Pack</button>
+        <label class="auto-chk" data-tip="Replace an existing pack with the same name">
+          <input type="checkbox" id="rp-overwrite" name="overwrite" /> Overwrite existing
+        </label>
+        <span id="rp-add-status" class="status-msg"></span>
+      </div>
+    </form>
+    <div id="rp-list"></div>
+  </aside>
 
   <!-- SLIDE-OUT BPM SYNC DRAWER -->
   <div id="grid-backdrop" class="drawer-backdrop hidden"></div>

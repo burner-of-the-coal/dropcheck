@@ -10,7 +10,7 @@ import math
 from dataclasses import asdict, dataclass
 
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import butter, hilbert, sosfilt, sosfiltfilt
 from scipy.signal.windows import hann
 
 from dropcheck.core.beatgrid import (
@@ -30,6 +30,15 @@ _PHASE_MIN_AMP = 1e-12
 _PHASE_WINDOW_GATE_DB = -40.0  # in-window RMS must be within 40 dB of the signal's own local peak to carry a phase
 _PHASE_REF_LOOKBACK_S = 0.150  # local-peak reference reaches this far before the window (covers the kick attack)
 _PHASE_MIN_TONALITY = 0.10  # |single-bin DFT| / window RMS: pure tone = 0.707, white noise ~0.02-0.03 (>= 3.5 sigma apart)
+
+# Steeply gliding kick tail detection across the 80 ms handoff window [bnd, bnd + 80 ms].
+# 15.0 Hz / 100 ms == 12.0 Hz pitch glide across 80 ms (~173 deg quadratic phase sweep across the handoff),
+# leaving >5x margin above steady kicks (~0-2.5 Hz/100ms) while cleanly flagging 15-20+ Hz / 80 ms psytrance/techno glides.
+GLIDING_KICK_TAIL_HZ_PER_100MS = 15.0
+_GLIDE_MIN_SUB_SHARE = 0.25   # sub-band [20, 145] Hz RMS must be >= 25% of raw tail RMS (rejects broadband noise)
+_GLIDE_MAX_RMSE_HZ = 6.0      # median per-beat linear-fit residual RMSE must be <= 6 Hz (rejects bandlimited noise)
+_GLIDE_MAX_BEAT_SLOPE_STD = 12.0  # beat-to-beat slope scatter cap when >= 3 beats available
+_GLIDE_MIN_TIME_STD_S = 0.012 # weighted energy time spread must span >= 12 ms std dev (rejects tiny blips)
 
 BASS_STYLE_HANDOFF: dict[str, float] = {
     "rolling_16th": 0.25,   # Psytrance / Hard Techno 16th-note rolling bass (K-B-B-B)
@@ -227,6 +236,251 @@ def is_constructive_handoff_db(ho_cancel_db: float) -> bool:
     return round(float(ho_cancel_db), 3) > 0.0
 
 
+def _estimate_kick_tail_fdom(wins: list[np.ndarray], sr: int) -> float | None:
+    """Estimate dominant kick-tail fundamental in [24, 135] Hz via phase-invariant Hann power spectrum."""
+    if not wins:
+        return None
+    n = len(wins[0])
+    if n < 16:
+        return None
+    nfft = max(2048, 1 << ((n - 1).bit_length() + 2))
+    w = hann(n, sym=False)
+    acc_p = np.zeros(nfft // 2 + 1, dtype=np.float64)
+    for x in wins:
+        if len(x) != n:
+            continue
+        spec = np.fft.rfft(x * w, n=nfft)
+        acc_p += spec.real * spec.real + spec.imag * spec.imag
+    freqs = np.fft.rfftfreq(nfft, 1.0 / float(sr))
+    mask = (freqs >= 24.0) & (freqs <= 135.0)
+    if not np.any(mask):
+        return None
+    idx_band = np.flatnonzero(mask)
+    p_band = acc_p[idx_band]
+    pk_val = float(np.max(p_band))
+    if pk_val <= _PWR_FLOOR:
+        return None
+    bi = int(np.argmax(p_band))
+    f_pk = float(freqs[idx_band[bi]])
+    # Subharmonic guard: if f_pk/2 >= 25 Hz holds >= 25% of peak power, f_pk is H2 rather than H1
+    if f_pk >= 52.0:
+        half_f = 0.5 * f_pk
+        sub_mask = (freqs >= half_f - 6.0) & (freqs <= half_f + 6.0)
+        if np.any(sub_mask) and float(np.max(acc_p[sub_mask])) >= 0.25 * pk_val:
+            sub_idx = np.flatnonzero(sub_mask)
+            f_pk = float(freqs[sub_idx[int(np.argmax(acc_p[sub_idx]))]])
+    return f_pk
+
+
+def measure_kick_tail_glide(
+    km: np.ndarray,
+    boundaries: list[int],
+    sr: int = DEFAULT_SR,
+    window_s: float = 0.080,
+    ref_lookback_samples: int | None = None,
+) -> float | None:
+    """Measure kick-tail instantaneous pitch slope across `[bnd, bnd + window_s]` in signed Hz / 100 ms.
+
+    Uses a phase-invariant, wrap-free complex lag-1 analytic phasor (`z[n+1] * conj(z[n])`) inside an
+    adaptive sub-band `[20, min(145, max(72, 1.62 * f_dom))] Hz` padded around each beat boundary so
+    zero-phase filtering and Hilbert transform have zero edge ringing and H2/H3 distortion cannot
+    alias into spurious slope.
+
+    Never fabricates a slope: returns `None` when kick tail energy in `[bnd, bnd + window_s]` is
+    silent/gated (< -40 dB re local peak), too brief to span the window, broadband noise, or
+    incoherent band-limited noise.
+    """
+    arr = np.asarray(km, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"Expected 1D mono kick array, got shape {arr.shape}")
+    if sr <= 0 or window_s <= 0.0:
+        raise ValueError(f"sr and window_s must be positive: sr={sr}, window_s={window_s}")
+    ho_n = int(round(float(window_s) * float(sr)))
+    if ho_n < 64 or arr.shape[0] < ho_n or not boundaries:
+        return None
+
+    pad = int(round(0.080 * float(sr)))
+    lookback = int(round(_PHASE_REF_LOOKBACK_S * float(sr))) if ref_lookback_samples is None else int(ref_lookback_samples)
+    hi_wide = min(145.0, 0.45 * float(sr))
+    if hi_wide <= 25.0:
+        return None
+    sos_wide = butter(4, [20.0, hi_wide], btype="bandpass", fs=float(sr), output="sos")
+    gate = 10.0 ** (_PHASE_WINDOW_GATE_DB / 20.0)
+
+    valid_beats: list[tuple[int, int, int]] = []
+    wide_wins: list[np.ndarray] = []
+    for raw_bnd in boundaries:
+        bnd = int(raw_bnd)
+        if bnd < 0 or bnd + ho_n > arr.shape[0]:
+            continue
+        ref_lo = max(0, bnd - lookback)
+        local_pk = float(np.max(np.abs(arr[ref_lo:bnd + ho_n])))
+        raw_win = arr[bnd:bnd + ho_n]
+        raw_rms = math.sqrt(float(np.mean(raw_win * raw_win)))
+        if local_pk <= _PHASE_MIN_AMP or raw_rms < gate * local_pk:
+            continue
+        p0 = max(0, bnd - pad)
+        p1 = min(arr.shape[0], bnd + ho_n + pad)
+        seg = arr[p0:p1]
+        padlen = min(3 * (2 * len(sos_wide) + 1), max(0, seg.shape[0] - 2))
+        if padlen < 3:
+            continue
+        filt_w = sosfiltfilt(sos_wide, seg, padlen=padlen)
+        o0 = bnd - p0
+        w_seg = filt_w[o0:o0 + ho_n]
+        sub_rms = math.sqrt(float(np.mean(w_seg * w_seg)))
+        if sub_rms < gate * local_pk or sub_rms < _GLIDE_MIN_SUB_SHARE * raw_rms:
+            continue
+        valid_beats.append((bnd, p0, p1))
+        wide_wins.append(w_seg)
+
+    if not valid_beats:
+        return None
+
+    f_dom = _estimate_kick_tail_fdom(wide_wins, sr)
+    if f_dom is None:
+        return None
+
+    hi_cut = min(hi_wide, max(72.0, 1.62 * f_dom))
+    sos_adapt = butter(4, [20.0, hi_cut], btype="bandpass", fs=float(sr), output="sos")
+
+    n_blocks = 40
+    blk_edges = np.linspace(0, ho_n - 1, n_blocks + 1, dtype=int)
+    t_centers = 0.5 * (blk_edges[:-1] + blk_edges[1:]) / float(sr)
+
+    per_beat_slopes: list[float] = []
+    per_beat_rmses: list[float] = []
+    d_acc = np.zeros(n_blocks, dtype=np.complex128)
+
+    for bnd, p0, p1 in valid_beats:
+        seg = arr[p0:p1]
+        padlen = min(3 * (2 * len(sos_adapt) + 1), max(0, seg.shape[0] - 2))
+        if padlen < 3:
+            continue
+        filt = sosfiltfilt(sos_adapt, seg, padlen=padlen)
+        z_full = hilbert(filt)
+        o0 = bnd - p0
+        z = z_full[o0:o0 + ho_n]
+        d = z[1:] * np.conj(z[:-1])
+        d_beat = np.empty(n_blocks, dtype=np.complex128)
+        for bi_k in range(n_blocks):
+            a = int(blk_edges[bi_k])
+            b = max(a + 1, int(blk_edges[bi_k + 1]))
+            d_beat[bi_k] = np.sum(d[a:b])
+        d_acc += d_beat
+
+        f_b = (float(sr) / (2.0 * math.pi)) * np.angle(d_beat)
+        w_b = np.abs(d_beat)
+        ws = float(np.sum(w_b))
+        if ws > _PWR_FLOOR:
+            wn = w_b / ws
+            tb = float(np.sum(wn * t_centers))
+            fb = float(np.sum(wn * f_b))
+            vt = float(np.sum(wn * (t_centers - tb) ** 2))
+            if vt >= (_GLIDE_MIN_TIME_STD_S ** 2):
+                sl = float(np.sum(wn * (t_centers - tb) * (f_b - fb)) / vt)
+                resid = f_b - (fb + sl * (t_centers - tb))
+                rmse = math.sqrt(float(np.sum(wn * resid * resid)))
+                per_beat_slopes.append(sl * 0.100)
+                per_beat_rmses.append(rmse)
+
+    if not per_beat_slopes:
+        return None
+    if float(np.median(per_beat_rmses)) > _GLIDE_MAX_RMSE_HZ:
+        return None
+    if len(per_beat_slopes) >= 3 and float(np.std(per_beat_slopes)) > _GLIDE_MAX_BEAT_SLOPE_STD:
+        return None
+
+    freqs = (float(sr) / (2.0 * math.pi)) * np.angle(d_acc)
+    mag_acc = np.abs(d_acc)
+    max_mag = float(np.max(mag_acc))
+    if max_mag <= _PWR_FLOOR:
+        return None
+    kern = np.ones(5, dtype=np.float64) / 5.0
+    w_raw = np.convolve(mag_acc, kern, mode="same")
+    w_raw = np.where(mag_acc >= 0.01 * max_mag, w_raw, 0.0)
+    w_sum = float(np.sum(w_raw))
+    if w_sum <= _PWR_FLOOR:
+        return None
+    w = w_raw / w_sum
+    t_bar = float(np.sum(w * t_centers))
+    f_bar = float(np.sum(w * freqs))
+    var_t = float(np.sum(w * (t_centers - t_bar) ** 2))
+    if var_t < (_GLIDE_MIN_TIME_STD_S ** 2):
+        return None
+    slope_100ms = float(np.sum(w * (t_centers - t_bar) * (freqs - f_bar)) / var_t) * 0.100
+    if not math.isfinite(slope_100ms):
+        return None
+    return 0.0 if abs(slope_100ms) < 1e-9 else slope_100ms
+
+
+def design_allpass_phase_rotator(sr: int, f0_hz: float, shift_deg: float) -> np.ndarray:
+    """Design a real, causal, unity-magnitude all-pass filter (SOS) rotating phase at `f0_hz` by `shift_deg`.
+
+    Cascades two identical 1st-order all-pass sections:
+        H(z) = ((a + z^-1) / (1 + a z^-1))^2,  a in (-1, 1)
+    Properties:
+      * Exact flat unity magnitude `|H(e^{jw})| == 1.0` across all frequencies 0..Nyquist (zero EQ coloration).
+      * `H(1) = +1` (0 deg at DC) and `H(-1) = +1` (0 deg at Nyquist -> upper harmonics preserve polarity).
+      * Exact analytical phase at `f0_hz` equals `shift_deg` (mod 360 deg) for any `shift_deg`.
+    """
+    if int(sr) <= 0:
+        raise ValueError(f"sr must be positive, got {sr}")
+    f0 = float(f0_hz)
+    if not math.isfinite(f0) or not (0.0 < f0 < 0.5 * float(sr)):
+        raise ValueError(f"f0_hz must be finite and in (0, sr/2), got f0_hz={f0_hz}, sr={sr}")
+    s_deg = float(shift_deg)
+    if not math.isfinite(s_deg):
+        raise ValueError(f"shift_deg must be finite, got {shift_deg}")
+
+    deg = ((s_deg + 180.0) % 360.0) - 180.0
+    if abs(deg) < 1e-6:
+        return np.array([[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]], dtype=np.float64)
+
+    phi_total = deg if deg < 0.0 else (deg - 360.0)
+    phi_1_rad = math.radians(abs(phi_total) * 0.5)
+    w0 = 2.0 * math.pi * f0 / float(sr)
+    k = math.tan(0.5 * phi_1_rad) / math.tan(0.5 * w0)
+    a = (1.0 - k) / (1.0 + k)
+    return np.array(
+        [
+            [a, 1.0, 0.0, 1.0, a, 0.0],
+            [a, 1.0, 0.0, 1.0, a, 0.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def apply_allpass_phase_rotation(
+    x: np.ndarray,
+    sr: int,
+    f0_hz: float,
+    shift_deg: float,
+    *,
+    circular: bool = False,
+) -> np.ndarray:
+    """Apply pure-linear unity-magnitude all-pass phase rotation at `f0_hz` along axis 0.
+
+    When `circular=True`, performs a periodic steady-state warm-up pass so beat-locked audition loops
+    have zero startup transient and wrap cleanly without clicks.
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    sos = design_allpass_phase_rotator(sr, f0_hz, shift_deg)
+    if arr.size == 0:
+        return arr.copy()
+    if not circular:
+        return sosfilt(sos, arr, axis=0)
+    zi_shape = (sos.shape[0], 2) if arr.ndim == 1 else (sos.shape[0], 2, arr.shape[1])
+    zi = np.zeros(zi_shape, dtype=np.float64)
+    warm = arr
+    if arr.shape[0] < int(sr):
+        reps = int(math.ceil(float(sr) / max(1, arr.shape[0])))
+        warm = np.concatenate([arr] * reps, axis=0)
+    _, zi = sosfilt(sos, warm, axis=0, zi=zi)
+    y, _ = sosfilt(sos, arr, axis=0, zi=zi)
+    return y
+
+
 @dataclass(frozen=True)
 class PhaseDiagnostic:
     bpm: float
@@ -246,6 +500,8 @@ class PhaseDiagnostic:
     bass_style: str = "rolling_16th"
     handoff_frac: float = 0.25
     key_detected: bool = False
+    gliding_kick_tail: bool = False
+    kick_glide_hz_per_100ms: float | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -311,10 +567,13 @@ def analyze_kb_phase(
     cancels: list[float] = []
     per_note_angles: dict[str, list[float]] = {}
     per_note_cancels: dict[str, list[float]] = {}
+    kick_boundaries: list[int] = []
 
     for bi in range(n_beats):
         beat_start = int(round(k0 + bi * spb))
         boundary = beat_start + q
+        if boundary + ho_n <= n:
+            kick_boundaries.append(boundary)
         b_end = min(n, boundary + ho_n)
         if b_end - boundary < int(0.030 * sr):
             continue
@@ -419,6 +678,17 @@ def analyze_kb_phase(
     else:
         status = "FAIL"
 
+    kick_glide_raw = measure_kick_tail_glide(
+        km, kick_boundaries, sr=sr, window_s=0.080, ref_lookback_samples=ref_lookback
+    )
+    if kick_glide_raw is not None:
+        kick_glide = round(float(kick_glide_raw), 2)
+        if kick_glide == 0.0:
+            kick_glide = 0.0
+    else:
+        kick_glide = None
+    is_gliding_tail = bool(kick_glide is not None and abs(kick_glide) >= GLIDING_KICK_TAIL_HZ_PER_100MS)
+
     return PhaseDiagnostic(
         bpm=round(float(bpm), 3),
         primary_f0_hz=round(primary_f0, 2),
@@ -437,6 +707,8 @@ def analyze_kb_phase(
         bass_style=style_name,
         handoff_frac=round(eff_frac, 4),
         key_detected=key_detected,
+        gliding_kick_tail=is_gliding_tail,
+        kick_glide_hz_per_100ms=kick_glide,
     )
 
 
@@ -498,6 +770,84 @@ def render_kb_preview_buffers(
     return {
         "original": orig_sum * scale,
         "fixed": fixed_sum * scale,
+        "kick": k_loop * scale,
+        "bass": b_loop * scale,
+    }
+
+
+def render_kb_audition_buffers(
+    k_lr: np.ndarray,
+    b_lr: np.ndarray,
+    bpm: float,
+    fix_nudge_ms: float,
+    fix_shift_deg: float,
+    f0_hz: float,
+    sr: int = DEFAULT_SR,
+    n_bars: int = 2,
+) -> dict[str, np.ndarray]:
+    """Render 4 pure-linear multi-fix A/B audition candidates plus Kick/Bass solos at identical linear gain.
+
+    Candidates (zero EQ coloration, zero nonlinear limiting/compression, single shared scalar gain):
+      * `original`: unmodified Kick + Bass sum
+      * `delay_nudge`: pure-linear circular time shift of bass by `fix_nudge_ms`
+      * `polarity_flip`: pure-linear `-1.0` sign inversion on bass
+      * `allpass`: pure-linear unity-magnitude (`|H(f)| == 1.0`) all-pass phase rotation of bass by
+        `fix_shift_deg` at `f0_hz`
+      * `kick`, `bass`: solo stems at the same shared linear gain
+    """
+    k_st = ensure_stereo(k_lr)
+    b_st = ensure_stereo(b_lr)
+    n = min(len(k_st), len(b_st))
+    k_st, b_st = k_st[:n], b_st[:n]
+
+    spb = 60.0 * sr / float(bpm)
+    k0 = detect_kick_beat_offset(k_st, bpm=bpm, sr=sr)
+    max_beats = max(1, int((n - k0) // spb))
+    use_beats = min(max_beats, max(1, int(n_bars) * 4))
+    loop_n = min(n - k0, int(round(use_beats * spb)))
+    if loop_n < 256:
+        k_loop = k_st.copy()
+        b_loop = b_st.copy()
+    else:
+        k_loop = k_st[k0:k0 + loop_n].copy()
+        b_loop = b_st[k0:k0 + loop_n].copy()
+
+    nudge_smp = int(round(float(fix_nudge_ms) * 1e-3 * sr))
+    b_delay = np.roll(b_loop, nudge_smp, axis=0) if len(b_loop) > 0 else b_loop.copy()
+    b_polarity = -1.0 * b_loop
+    b_allpass = apply_allpass_phase_rotation(b_loop, sr=sr, f0_hz=f0_hz, shift_deg=fix_shift_deg, circular=True)
+
+    orig_sum = k_loop + b_loop
+    delay_sum = k_loop + b_delay
+    polarity_sum = k_loop + b_polarity
+    allpass_sum = k_loop + b_allpass
+
+    # Tiny 0.5 ms edge fade on loop wrap guarantees zero click on seamless loop wrap
+    fade_n = min(len(k_loop) // 8, max(1, int(round(0.0005 * sr))))
+    if fade_n > 1:
+        fi = np.linspace(0.0, 1.0, fade_n)[:, None]
+        fo = np.linspace(1.0, 0.0, fade_n)[:, None]
+        for buf in (orig_sum, delay_sum, polarity_sum, allpass_sum, k_loop, b_loop):
+            buf[:fade_n] *= fi
+            buf[-fade_n:] *= fo
+
+    # Single shared linear gain across ALL 4 candidates + solos so comparison has zero loudness bias
+    pk = max(
+        float(np.max(np.abs(orig_sum))),
+        float(np.max(np.abs(delay_sum))),
+        float(np.max(np.abs(polarity_sum))),
+        float(np.max(np.abs(allpass_sum))),
+        float(np.max(np.abs(k_loop))),
+        float(np.max(np.abs(b_loop))),
+        1e-9,
+    )
+    target_pk = 10.0 ** (-1.5 / 20.0)
+    scale = target_pk / pk
+    return {
+        "original": orig_sum * scale,
+        "delay_nudge": delay_sum * scale,
+        "polarity_flip": polarity_sum * scale,
+        "allpass": allpass_sum * scale,
         "kick": k_loop * scale,
         "bass": b_loop * scale,
     }

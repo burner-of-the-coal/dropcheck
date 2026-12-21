@@ -20,6 +20,7 @@ from dropcheck.cli import main as cli_main
 from dropcheck.cli.main import app
 from dropcheck.core import doctor as dr
 from dropcheck.core.master_qc import STREAMING_CODECS, select_streaming_encoders
+from dropcheck.core.ref_packs import REF_PACKS_PATH_ENV, REF_PACKS_VERSION, add_ref_pack
 from dropcheck.core.workspace import CorruptWorkspaceError, WorkspaceStore
 
 runner = CliRunner()
@@ -51,10 +52,12 @@ POSIX_NON_ROOT = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
-def _fast_studio_probe_and_posix(monkeypatch):
+def _fast_studio_probe_and_posix(monkeypatch, tmp_path):
     monkeypatch.setattr(dr, "STUDIO_PROBE_TIMEOUT_S", 0.3)
     # Pin POSIX behaviour so the suite is host-independent (Windows CI); Windows tests re-patch this to True.
     monkeypatch.setattr(dr, "_is_windows", lambda: False)
+    # Isolate ref_packs.json so the developer's real ~/.dropcheck/ref_packs.json never affects doctor tests.
+    monkeypatch.setenv(REF_PACKS_PATH_ENV, str(tmp_path / "_isolated_ref_packs" / "ref_packs.json"))
 
 
 def _cp(stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess:
@@ -142,7 +145,7 @@ def test_happy_path_all_pass(monkeypatch, tmp_path):
     assert rep["status"] == dr.PASS
     assert (rep["n_fail"], rep["n_warn"], rep["n_skip"]) == (0, 0, 0)
     names = by_name(rep)
-    assert set(names) == {"python", "ffmpeg", *ENCODER_NAMES, "workspace", "workspace_state", "studio_port"}
+    assert set(names) == {"python", "ffmpeg", *ENCODER_NAMES, "workspace", "workspace_state", "ref_packs", "studio_port"}
     assert all(c["status"] == dr.PASS for c in rep["checks"])
     assert "7.1.2" in names["ffmpeg"]["detail"]
     assert "libvorbis" in names["encoder:libvorbis"]["detail"]
@@ -773,3 +776,141 @@ def test_cli_default_ports_and_workspace_match_ui():
 def test_doctor_listed_in_help():
     res = runner.invoke(app, ["--help"])
     assert res.exit_code == 0 and "doctor" in res.stdout
+
+
+# ------------------------------------------------------------------ ref_packs read-only parity
+
+
+def test_doctor_ref_packs_absent_is_pass_and_creates_nothing(monkeypatch, tmp_path):
+    fake_ffmpeg(monkeypatch)
+    rp_dir = tmp_path / "fresh_home_dropcheck"
+    rp_path = rp_dir / "ref_packs.json"
+    rep = dr.run_doctor(workspace=tmp_path / "ws", port=free_port(), ref_packs_path=rp_path)
+    c = by_name(rep)["ref_packs"]
+    assert c["status"] == dr.PASS
+    assert "no reference packs configured" in c["detail"]
+    # Strictly read-only: never creates ~/.dropcheck, ref_packs.json, or .lock
+    assert not rp_dir.exists()
+
+
+def test_doctor_ref_packs_healthy_passes_with_counts(monkeypatch, tmp_path):
+    fake_ffmpeg(monkeypatch)
+    rp_dir = tmp_path / "cfg"
+    rp_path = rp_dir / "ref_packs.json"
+    refs1 = tmp_path / "refs1"
+    refs1.mkdir()
+    (refs1 / "a.wav").write_bytes(b"x")
+    (refs1 / "b.flac").write_bytes(b"y")
+    refs2 = tmp_path / "refs2"
+    refs2.mkdir()
+    (refs2 / "c.mp3").write_bytes(b"z")
+    add_ref_pack("psy-club", refs1, store_path=rp_path)
+    add_ref_pack("festival", refs2, store_path=rp_path)
+
+    # Remove lockfile first to prove doctor never recreates it
+    lock_file = rp_dir / ".ref_packs.json.lock"
+    if lock_file.exists():
+        lock_file.unlink()
+    before_bytes = rp_path.read_bytes()
+    before_names = sorted(p.name for p in rp_dir.iterdir())
+
+    rep = dr.run_doctor(workspace=tmp_path / "ws", port=free_port(), ref_packs_path=rp_path)
+    c = by_name(rep)["ref_packs"]
+    assert c["status"] == dr.PASS
+    assert "2 pack(s)" in c["detail"] and "3 audio file(s)" in c["detail"]
+    assert rp_path.read_bytes() == before_bytes
+    assert sorted(p.name for p in rp_dir.iterdir()) == before_names
+
+
+def test_doctor_ref_packs_missing_or_empty_folder_warns_naming_packs(monkeypatch, tmp_path):
+    fake_ffmpeg(monkeypatch)
+    rp_dir = tmp_path / "cfg"
+    rp_path = rp_dir / "ref_packs.json"
+    d_miss = tmp_path / "gone"
+    d_miss.mkdir()
+    (d_miss / "t.wav").write_bytes(b"x")
+    d_empty = tmp_path / "empty"
+    d_empty.mkdir()
+    (d_empty / "t.wav").write_bytes(b"x")
+    d_ok = tmp_path / "ok"
+    d_ok.mkdir()
+    (d_ok / "t.wav").write_bytes(b"x")
+
+    add_ref_pack("deleted-refs", d_miss, store_path=rp_path)
+    add_ref_pack("emptied-refs", d_empty, store_path=rp_path)
+    add_ref_pack("good-refs", d_ok, store_path=rp_path)
+
+    (d_miss / "t.wav").unlink()
+    d_miss.rmdir()
+    (d_empty / "t.wav").unlink()
+
+    before_bytes = rp_path.read_bytes()
+    rep = dr.run_doctor(workspace=tmp_path / "ws", port=free_port(), ref_packs_path=rp_path)
+    c = by_name(rep)["ref_packs"]
+    assert c["status"] == dr.WARN
+    assert "deleted-refs (missing)" in c["detail"]
+    assert "emptied-refs (empty)" in c["detail"]
+    assert "2/3 pack(s)" in c["detail"]
+    assert "did not modify" in c["hint"]
+    assert rep["status"] == dr.WARN
+    assert dr.exit_code(rep) == 0
+    assert dr.exit_code(rep, strict=True) == 1
+    assert rp_path.read_bytes() == before_bytes
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{corrupt json",
+        "[1, 2, 3]",
+        json.dumps({"version": 0, "packs": {}}),
+        json.dumps({"version": 1, "packs": {"bad/name": {"path": "/tmp"}}}),
+    ],
+)
+def test_doctor_ref_packs_corrupt_fails_without_modifying_or_quarantining(monkeypatch, tmp_path, content):
+    fake_ffmpeg(monkeypatch)
+    rp_dir = tmp_path / "cfg"
+    rp_dir.mkdir()
+    rp_path = rp_dir / "ref_packs.json"
+    rp_path.write_text(content, encoding="utf-8")
+
+    rep = dr.run_doctor(workspace=tmp_path / "ws", port=free_port(), ref_packs_path=rp_path)
+    c = by_name(rep)["ref_packs"]
+    assert c["status"] == dr.FAIL
+    assert "did not modify" in c["hint"]
+    assert rep["status"] == dr.FAIL and dr.exit_code(rep) == 1
+    # Zero mutation, zero quarantine, zero lockfile created
+    assert rp_path.read_text(encoding="utf-8") == content
+    assert [p.name for p in rp_dir.iterdir()] == ["ref_packs.json"]
+
+
+def test_doctor_ref_packs_newer_version_fails_without_modifying(monkeypatch, tmp_path):
+    fake_ffmpeg(monkeypatch)
+    rp_dir = tmp_path / "cfg"
+    rp_dir.mkdir()
+    rp_path = rp_dir / "ref_packs.json"
+    future_text = json.dumps({"version": REF_PACKS_VERSION + 5, "packs": {}})
+    rp_path.write_text(future_text, encoding="utf-8")
+
+    rep = dr.run_doctor(workspace=tmp_path / "ws", port=free_port(), ref_packs_path=rp_path)
+    c = by_name(rep)["ref_packs"]
+    assert c["status"] == dr.FAIL
+    assert f"version {REF_PACKS_VERSION + 5}" in c["detail"]
+    assert "Upgrade dropcheck" in c["hint"] and "did not modify" in c["hint"]
+    assert rep["status"] == dr.FAIL and dr.exit_code(rep) == 1
+    assert rp_path.read_text(encoding="utf-8") == future_text
+    assert [p.name for p in rp_dir.iterdir()] == ["ref_packs.json"]
+
+
+def test_doctor_cli_respects_dropcheck_ref_packs_path_env(monkeypatch, tmp_path):
+    fake_ffmpeg(monkeypatch)
+    rp_path = tmp_path / "env_cfg" / "ref_packs.json"
+    rp_path.parent.mkdir()
+    rp_path.write_text("{broken", encoding="utf-8")
+    monkeypatch.setenv(REF_PACKS_PATH_ENV, str(rp_path))
+
+    res = runner.invoke(app, ["doctor", "--workspace", str(tmp_path / "ws"), "--port", str(free_port()), "--json", "-"])
+    assert res.exit_code == 1
+    data = json.loads(res.stdout)
+    assert by_name(data)["ref_packs"]["status"] == "FAIL"
+    assert [p.name for p in rp_path.parent.iterdir()] == ["ref_packs.json"]

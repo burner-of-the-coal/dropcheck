@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from dropcheck import __version__
+from dropcheck.core.album import analyze_album
 from dropcheck.core.beatgrid import tempo_grid_ms
 from dropcheck.core.blind_ab import create_blind_session, reveal_blind_session
 from dropcheck.core.diff import diff_audits
@@ -148,6 +149,20 @@ def build_mcp_server():
         res = check_release_readiness(
             Path(master_path).expanduser(),
             target=target,
+            check_codecs=check_codecs,
+        )
+        return _stamp(res)
+
+    @mcp.tool()
+    def check_album(
+        folder: str,
+        profile: str = "distrokid",
+        check_codecs: Optional[bool] = None,
+    ) -> dict:
+        """Check EP / album mastering consistency strictly against the album's own median (LUFS, PLR, True Peak, 20-150 Hz sub share, hi-low brightness tilt, 20-100 Hz sub-mono tier) plus per-track release QC."""
+        res = analyze_album(
+            Path(folder).expanduser(),
+            profile=profile,
             check_codecs=check_codecs,
         )
         return _stamp(res)

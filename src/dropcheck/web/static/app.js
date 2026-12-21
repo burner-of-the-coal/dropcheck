@@ -91,7 +91,8 @@
         lines.push("- Tonal Zones: " + report.tonal_zones.map((z) => `${z.zone} ${z.level_db} dB`).join(" | "));
       }
       if (rc.n_refs > 0) {
-        lines.push(`- Reference Diff (${rc.n_refs} refs): 16-band RMS err = ${rc.spec_rms_err_db} dB`);
+        const packTag = report.ref_pack ? ` [pack: ${report.ref_pack}]` : "";
+        lines.push(`- Reference Diff (${rc.n_refs} refs${packTag}): 16-band RMS err = ${rc.spec_rms_err_db} dB`);
       }
     } else if (mode === "kb") {
       const ph = report.phase || {};
@@ -103,6 +104,9 @@
       }
       lines.push(`- Style: ${report.bass_style || ph.bass_style || "rolling_16th"} | Tempo: ${report.bpm ?? "-"} BPM | Root: ${ph.primary_note || "-"} (${ph.primary_f0_hz ?? "-"} Hz) | Beats: ${ph.beats_analyzed ?? "-"}`);
       lines.push(`- Handoff Status: ${ph.status || "-"} | Signed Phase: ${fmt(ph.handoff_phase_signed_deg, "deg", true)} (abs ${fmt(ph.handoff_phase_deg, "deg")}) | 80 ms Coherent Sum Gain: ${fmt(ph.handoff_cancel_80ms_db, "dB", true)}`);
+      if (ph.kick_glide_hz_per_100ms != null || ph.gliding_kick_tail) {
+        lines.push(`- Kick Tail Pitch Glide (80 ms handoff): ${fmt(ph.kick_glide_hz_per_100ms, "Hz/100ms", true)} | Gliding Tail: ${ph.gliding_kick_tail ? "YES (trust 80 ms sum + ear check over fixed boundary angle)" : "no"}`);
+      }
       lines.push(`- Exact DAW Fix: nudge bass timing ${fmt(ph.fix_nudge_ms, "ms", true)} OR shift bass synth phase ${fmt(ph.fix_shift_deg, "deg", true)}`);
       lines.push(`- Sub Stereo (20-150 Hz): Side/Mid ${fmt(sub.side_to_mid_db, "dB")} | corr ${sub.corr ?? "-"} | mono loss ${fmt(sub.mono_loss_db, "dB")}`);
       lines.push(`- Drop Punch: K0/B23 ${fmt(tel.k0_over_b23_db, "dB", true)} | K_full ${fmt(tel.k_full_mid_db, "dB")} | K_low ${fmt(tel.k_low_mid_db, "dB")} | Low share ${fmt(tel.low_pct_st, "%")}`);
@@ -149,7 +153,8 @@
       }
       lines.push(`- Boundary Seams Flagged: ${seams.n_flagged ?? 0}`);
       if (rc.n_refs > 0) {
-        lines.push(`- Reference Diff (${rc.n_refs} refs): 16-band RMS err = ${rc.spec_rms_err_db} dB`);
+        const packTag = report.ref_pack ? ` [pack: ${report.ref_pack}]` : "";
+        lines.push(`- Reference Diff (${rc.n_refs} refs${packTag}): 16-band RMS err = ${rc.spec_rms_err_db} dB`);
       }
       if (diff && Array.isArray(diff.changes) && diff.changes.length) {
         const notable = diff.changes.filter((c) => c.status !== "UNCHANGED");
@@ -1012,14 +1017,15 @@
     const rc = d.ref_comparison || {};
     const mode = drawSpectrumOrDiff("#quick-spec-canvas", rc.spec_16band_diff_db, tel.spec_16band);
     if (mode === "diff") {
-      $("#quick-spec-title").textContent = `16-Band Diff vs. Your ${rc.n_refs} Reference(s)`;
+      const packLbl = d.ref_pack ? `Pack "${d.ref_pack}" (${rc.n_refs} refs)` : `Your ${rc.n_refs} Reference(s)`;
+      $("#quick-spec-title").textContent = `16-Band Diff vs. ${packLbl}`;
       $("#quick-spec-badge").textContent = `RMS err ${rc.spec_rms_err_db} dB`;
       const poolHint = rc.n_refs < 3 ? " (Add 3+ refs for prescriptive EQ advice.)" : "";
       $("#quick-spec-note").textContent = `Green = within ±2 dB of your refs (${(rc.ref_names || []).join(", ")}). Red above line = louder than refs; red below = thinner.${poolHint}`;
     } else {
       $("#quick-spec-title").textContent = "16-Band Tonal Profile (Your Track)";
       $("#quick-spec-badge").textContent = "Pure Measurement";
-      $("#quick-spec-note").textContent = "Showing your drop's measured energy profile across 25 Hz – 14 kHz. Drop 1+ of your own reference tracks above to switch to Red/Green Reference Diff bars.";
+      $("#quick-spec-note").textContent = "Showing your drop's measured energy profile across 25 Hz – 14 kHz. Drop 1+ of your own reference tracks or pick a Saved Reference Pack above to switch to Red/Green Reference Diff bars.";
     }
 
     $("#quick-zones").innerHTML = (d.tonal_zones || []).map((z) => `
@@ -1364,7 +1370,14 @@
   // ---------------- TAB 3: KICK & BASS PHASE MICROSCOPE + LIVE AUDITION ----------------
   let lastWf = null;
   let kbPreviewReady = false;
-  const KB_KEY_MAP = { "1": "original", "2": "fixed", "3": "kick", "4": "bass" };
+  const KB_KEY_MAP = {
+    "1": "original",
+    "2": "delay_nudge",
+    "3": "polarity_flip",
+    "4": "allpass",
+    "5": "kick",
+    "6": "bass",
+  };
 
   function drawWaveform(wf) {
     if (!wf) return;
@@ -1420,8 +1433,9 @@
   function updateKbAuditionButtons() {
     const active = kbDeck.isPlaying() ? kbDeck.activeKey() : null;
     document.querySelectorAll(".aud-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.kbTrack === active);
-      b.disabled = !kbPreviewReady;
+      const key = b.dataset.kbTrack;
+      b.classList.toggle("active", key === active);
+      b.disabled = !kbPreviewReady || !kbDeck.hasBuffer(key);
     });
   }
   document.querySelectorAll(".aud-btn").forEach((b) => {
@@ -1481,18 +1495,37 @@
     if (!job) return;
     const data = job.data;
 
-    if (data.preview && data.preview.tracks) {
+    let auditionLoadErr = null;
+    if (data.preview && (data.preview.candidates || data.preview.tracks)) {
       try {
-        job.setBar(96, "Decoding live Original vs. Phase-Fixed audio loop...");
-        await kbDeck.loadUrls(data.preview.tracks);
-        kbPreviewReady = true;
-      } catch (_) {
+        job.setBar(96, "Decoding 4 pure-linear audition candidates & solo loops...");
+        const urlMap = {};
+        const cands = data.preview.candidates || {};
+        const trks = data.preview.tracks || {};
+        if (cands.original && cands.original.url) urlMap.original = cands.original.url;
+        else if (trks.original) urlMap.original = trks.original;
+        if (cands.delay_nudge && cands.delay_nudge.url) urlMap.delay_nudge = cands.delay_nudge.url;
+        else if (trks.fixed) urlMap.delay_nudge = trks.fixed;
+        if (cands.polarity_flip && cands.polarity_flip.url) urlMap.polarity_flip = cands.polarity_flip.url;
+        if (cands.allpass && cands.allpass.url) urlMap.allpass = cands.allpass.url;
+        if (trks.kick) urlMap.kick = trks.kick;
+        if (trks.bass) urlMap.bass = trks.bass;
+        await kbDeck.loadUrls(urlMap);
+        kbPreviewReady = Boolean(urlMap.original);
+      } catch (err) {
         kbPreviewReady = false;
+        auditionLoadErr = err && err.message ? err.message : String(err || "unknown audio decode error");
       }
     }
     job.hideProgress();
     const kbBpmTxt = data.bpm_confident === false ? `~${data.bpm} BPM low conf` : `${data.bpm} BPM${data.bpm_detected ? " auto" : ""}`;
-    $("#kb-status").textContent = `Done in ${job.elapsed_s}s (${kbBpmTxt}).`;
+    if (auditionLoadErr) {
+      $("#kb-status").classList.add("err");
+      $("#kb-status").textContent = `Done in ${job.elapsed_s}s (${kbBpmTxt}) — Live audition audio failed to load: ${auditionLoadErr}`;
+    } else {
+      $("#kb-status").classList.remove("err");
+      $("#kb-status").textContent = `Done in ${job.elapsed_s}s (${kbBpmTxt}).`;
+    }
     if (data.bpm_confident !== false) syncGridBpm(data.bpm);
     $("#kb-results").classList.remove("hidden");
 
@@ -1501,22 +1534,29 @@
     const nudgeDir = ph.fix_nudge_ms >= 0 ? `Delay bass +${ph.fix_nudge_ms} ms` : `Shift bass earlier ${ph.fix_nudge_ms} ms`;
     const subMonoGood = sub.side_to_mid_db == null || sub.side_to_mid_db <= -40;
     const keyTag = ph.key_detected ? " auto" : "";
+    const glideVal = ph.kick_glide_hz_per_100ms;
+    const glideBadge = ph.gliding_kick_tail
+      ? ` <span class="badge warn gliding" tabindex="0" data-tip="Kick tail pitch glides ${esc(glideVal != null ? (glideVal >= 0 ? "+" : "") + glideVal + " Hz/100ms" : "steeply")} across the 80 ms handoff — trust the 80 ms coherent sum and a blind ear check rather than chasing a fixed boundary angle.">Gliding Tail</span>`
+      : "";
+    const glideSub = glideVal != null
+      ? ` · Tail glide ${glideVal >= 0 ? "+" : ""}${glideVal} Hz/100ms`
+      : "";
 
     $("#kb-kpis").innerHTML = `
       <div class="kpi">
         <div class="k-label">Handoff Verdict ${tip("Checks whether kick tail and bass push together or cancel out at the transition.")}</div>
-        <div class="k-val">${badge(ph.status)}</div>
+        <div class="k-val">${badge(ph.status)}${glideBadge}</div>
         <div class="k-sub">Root ${esc(ph.primary_note)} (${ph.primary_f0_hz} Hz${keyTag}) · ${esc(kbBpmTxt)} · ${ph.beats_analyzed} beats</div>
       </div>
       <div class="kpi">
-        <div class="k-label">Phase &amp; Bass Gain ${tip("0° = perfect lock; ±180° = full cancellation. Positive dB means kick + bass reinforce each other.")}</div>
+        <div class="k-label">Phase &amp; Bass Gain ${tip("0° = perfect lock; ±180° = full cancellation. Positive dB means kick + bass reinforce each other. On gliding kick tails, trust the 80 ms sum over a fixed boundary angle.")}</div>
         <div class="k-val">${ph.handoff_phase_signed_deg >= 0 ? "+" : ""}${ph.handoff_phase_signed_deg}°</div>
-        <div class="k-sub">Transition gain: <strong>${ph.handoff_cancel_80ms_db >= 0 ? "+" : ""}${ph.handoff_cancel_80ms_db} dB</strong></div>
+        <div class="k-sub">80 ms sum: <strong>${ph.handoff_cancel_80ms_db >= 0 ? "+" : ""}${ph.handoff_cancel_80ms_db} dB</strong>${esc(glideSub)}</div>
       </div>
       <div class="kpi">
-        <div class="k-label">Exact DAW Fix ${tip("Apply Track Delay in your DAW by this exact millisecond value, or adjust synth Phase knob and verify by ear.")}</div>
+        <div class="k-label">Exact DAW Fix ${tip("Apply Track Delay in your DAW by this exact millisecond value, try Polarity Flip (180°), or rotate phase via an all-pass filter at f0 — always verify by ear.")}</div>
         <div class="k-val">${ph.fix_nudge_ms >= 0 ? "+" : ""}${ph.fix_nudge_ms} ms</div>
-        <div class="k-sub">${esc(nudgeDir)} <span class="tech-only">(or ${ph.fix_shift_deg >= 0 ? "+" : ""}${ph.fix_shift_deg}°)</span></div>
+        <div class="k-sub">${esc(nudgeDir)} <span class="tech-only">(or ${ph.fix_shift_deg >= 0 ? "+" : ""}${ph.fix_shift_deg}° @ ${ph.primary_f0_hz} Hz)</span></div>
       </div>
       <div class="kpi">
         <div class="k-label">Sub-Bass Mono Lock ${tip("Isolated Kick+Bass stems below 150 Hz should stay strictly mono for club systems.")}</div>
@@ -1529,7 +1569,22 @@
     drawWaveform(lastWf);
 
     if (kbPreviewReady) {
-      $("#kb-aud-fixed").textContent = `[2] ▶ Phase-Fixed (${ph.fix_nudge_ms >= 0 ? "+" : ""}${ph.fix_nudge_ms} ms)`;
+      const nudgeSigned = `${ph.fix_nudge_ms >= 0 ? "+" : ""}${ph.fix_nudge_ms} ms`;
+      const shiftSigned = `${ph.fix_shift_deg >= 0 ? "+" : ""}${ph.fix_shift_deg}°`;
+      const delayBtn = $("#kb-aud-delay");
+      const polBtn = $("#kb-aud-polarity");
+      const apBtn = $("#kb-aud-allpass");
+      if (delayBtn) {
+        delayBtn.textContent = `[2] ▶ Delay Nudge (${nudgeSigned})`;
+        delayBtn.setAttribute("data-tip", `Pure-linear time delay shift on bass by ${nudgeSigned} (identical gain, zero EQ coloration) — ear check required`);
+      }
+      if (polBtn) {
+        polBtn.textContent = "[3] ▶ Polarity Flip (180°)";
+      }
+      if (apBtn) {
+        apBtn.textContent = `[4] ▶ All-Pass (${shiftSigned} @ ${ph.primary_f0_hz} Hz)`;
+        apBtn.setAttribute("data-tip", `Pure-linear unity-magnitude (|H(f)| = 1.0) all-pass phase rotation of ${shiftSigned} at ${ph.primary_f0_hz} Hz — zero EQ coloration, ear check required`);
+      }
       $("#kb-audition").classList.remove("hidden");
       updateKbAuditionButtons();
     } else {
@@ -1667,13 +1722,14 @@
     const rc = data.ref_comparison || {};
     const specMode = drawSpectrumOrDiff("#audit-spec-canvas", rc.spec_16band_diff_db, (data.drop_telemetry || {}).spec_16band);
     if (specMode === "diff") {
-      $("#audit-spec-title").textContent = `16-Band Diff vs. ${rc.n_refs} Ref(s)`;
+      const packLbl = data.ref_pack ? `Pack "${data.ref_pack}" (${rc.n_refs} refs)` : `${rc.n_refs} Ref(s)`;
+      $("#audit-spec-title").textContent = `16-Band Diff vs. ${packLbl}`;
       $("#audit-spec-badge").textContent = `RMS err ${rc.spec_rms_err_db} dB`;
       $("#audit-spec-note").textContent = `Compared against: ${(rc.ref_names || []).join(", ")}`;
     } else {
       $("#audit-spec-title").textContent = "16-Band Tonal Profile";
       $("#audit-spec-badge").textContent = "Pure Measurement";
-      $("#audit-spec-note").textContent = "Drop 1+ reference tracks above to compare against your own reference pool.";
+      $("#audit-spec-note").textContent = "Drop 1+ reference tracks or pick a Saved Reference Pack above to compare against your own reference pool.";
     }
     drawGrooveHeatmap((data.drop_telemetry || {}).env5_16slot);
   }
@@ -2055,6 +2111,204 @@
   $("#grid-backdrop").addEventListener("click", closeGridDrawer);
   $("#grid-go").addEventListener("click", loadGrid);
 
+  // ---------------- USER-OWNED REFERENCE PACKS (Tab 1 & Tab 4 Selector + Drawer) ----------------
+  let cachedRefPacks = [];
+  let refPacksLoadError = null;
+
+  function updateRefPackInlineMsg(selectId, msgId) {
+    const sel = $(selectId);
+    const msgEl = $(msgId);
+    if (!sel || !msgEl) return;
+    if (refPacksLoadError) {
+      msgEl.textContent = `Reference packs error: ${refPacksLoadError}`;
+      msgEl.classList.add("err");
+      msgEl.classList.remove("hidden");
+      return;
+    }
+    const chosen = sel.value;
+    if (!chosen) {
+      msgEl.textContent = "";
+      msgEl.classList.remove("err");
+      msgEl.classList.add("hidden");
+      return;
+    }
+    const found = cachedRefPacks.find((p) => p.name === chosen);
+    if (found && !found.ok) {
+      msgEl.textContent = `Pack "${found.name}" unavailable (${found.status}): ${found.warning || "check folder on disk"}`;
+      msgEl.classList.remove("err");
+      msgEl.classList.remove("hidden");
+    } else {
+      msgEl.textContent = "";
+      msgEl.classList.remove("err");
+      msgEl.classList.add("hidden");
+    }
+  }
+
+  function renderRefPackSelectors() {
+    const pairs = [
+      ["#quick-ref-pack", "#quick-ref-pack-msg"],
+      ["#audit-ref-pack", "#audit-ref-pack-msg"],
+    ];
+    pairs.forEach(([selId, msgId]) => {
+      const sel = $(selId);
+      if (!sel) return;
+      const prev = sel.value;
+      const opts = ['<option value="">None (use dropped files or no refs)</option>'];
+      cachedRefPacks.forEach((p) => {
+        const statusTxt = p.ok
+          ? `${p.audio_count} track${p.audio_count === 1 ? "" : "s"}`
+          : `${String(p.status || "issue").toUpperCase()} — ${p.audio_count} tracks`;
+        opts.push(`<option value="${esc(p.name)}">${esc(p.name)} (${esc(statusTxt)})</option>`);
+      });
+      sel.innerHTML = opts.join("");
+      if (prev && cachedRefPacks.some((p) => p.name === prev)) {
+        sel.value = prev;
+      }
+      updateRefPackInlineMsg(selId, msgId);
+    });
+  }
+
+  function renderRefPackDrawerList() {
+    const listEl = $("#rp-list");
+    const errEl = $("#rp-drawer-error");
+    if (!listEl) return;
+    if (errEl) {
+      if (refPacksLoadError) {
+        errEl.innerHTML = `<div class="inline-alert-body">${badge("fail", "STORE ERROR")}<span>${esc(refPacksLoadError)}</span></div>`;
+        errEl.classList.remove("hidden");
+      } else {
+        errEl.innerHTML = "";
+        errEl.classList.add("hidden");
+      }
+    }
+    if (!cachedRefPacks.length) {
+      listEl.innerHTML = refPacksLoadError
+        ? ""
+        : `<p class="hint">No reference packs saved yet. Add a local folder above (or run <code>dropcheck refs add &lt;name&gt; &lt;folder&gt;</code>).</p>`;
+      return;
+    }
+    listEl.innerHTML = cachedRefPacks.map((p) => {
+      const stBadge = p.ok
+        ? badge("pass", `${p.audio_count} TRACK${p.audio_count === 1 ? "" : "S"}`)
+        : badge(p.status === "empty" ? "warn" : "fail", String(p.status || "broken").toUpperCase());
+      const noteHtml = p.notes ? `<div class="hint" style="margin-top:2px">${esc(p.notes)}</div>` : "";
+      const warnHtml = p.warning ? `<div class="rp-item-warn">${esc(p.warning)}</div>` : "";
+      return `
+        <div class="rp-item">
+          <div class="rp-item-meta">
+            <div class="rp-item-head">
+              <strong>${esc(p.name)}</strong>
+              ${stBadge}
+            </div>
+            <div class="rp-item-path">${esc(p.path)}</div>
+            ${noteHtml}
+            ${warnHtml}
+          </div>
+          <button type="button" class="btn danger-ghost js-rp-del" data-name="${esc(p.name)}" data-tip="Remove pack entry (never deletes your audio files)">Remove</button>
+        </div>
+      `;
+    }).join("");
+    listEl.querySelectorAll(".js-rp-del").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const name = btn.dataset.name;
+        if (!name) return;
+        const stEl = $("#rp-add-status");
+        try {
+          const resp = await fetch(`/api/ref-packs/${encodeURIComponent(name)}`, { method: "DELETE" });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || `Delete failed (HTTP ${resp.status})`);
+          if (stEl) {
+            stEl.classList.remove("err");
+            stEl.textContent = `Removed "${name}".`;
+          }
+          await refreshRefPacks();
+        } catch (err) {
+          if (stEl) {
+            stEl.classList.add("err");
+            stEl.textContent = `Error: ${err.message}`;
+          }
+        }
+      });
+    });
+  }
+
+  async function refreshRefPacks() {
+    try {
+      const resp = await fetch("/api/ref-packs");
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        refPacksLoadError = data.detail || `Failed to load reference packs (HTTP ${resp.status})`;
+        cachedRefPacks = [];
+      } else {
+        refPacksLoadError = null;
+        cachedRefPacks = Array.isArray(data.packs) ? data.packs : [];
+      }
+    } catch (err) {
+      refPacksLoadError = err && err.message ? err.message : "Could not reach local Studio server";
+      cachedRefPacks = [];
+    }
+    renderRefPackSelectors();
+    renderRefPackDrawerList();
+    return cachedRefPacks;
+  }
+
+  function openRefPacksDrawer() {
+    $("#rp-backdrop")?.classList.remove("hidden");
+    $("#rp-drawer")?.classList.remove("hidden");
+    refreshRefPacks();
+  }
+
+  function closeRefPacksDrawer() {
+    $("#rp-backdrop")?.classList.add("hidden");
+    $("#rp-drawer")?.classList.add("hidden");
+  }
+
+  $("#quick-ref-pack")?.addEventListener("change", () => updateRefPackInlineMsg("#quick-ref-pack", "#quick-ref-pack-msg"));
+  $("#audit-ref-pack")?.addEventListener("change", () => updateRefPackInlineMsg("#audit-ref-pack", "#audit-ref-pack-msg"));
+  document.querySelectorAll(".js-ref-pack-refresh").forEach((b) => b.addEventListener("click", () => refreshRefPacks()));
+  document.querySelectorAll(".js-ref-pack-manage").forEach((b) => b.addEventListener("click", openRefPacksDrawer));
+  $("#rp-close")?.addEventListener("click", closeRefPacksDrawer);
+  $("#rp-backdrop")?.addEventListener("click", closeRefPacksDrawer);
+
+  $("#rp-add-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const stEl = $("#rp-add-status");
+    const name = ($("#rp-name")?.value || "").trim();
+    const folder = ($("#rp-folder")?.value || "").trim();
+    const notesRaw = ($("#rp-notes")?.value || "").trim();
+    const overwrite = Boolean($("#rp-overwrite")?.checked);
+    if (stEl) {
+      stEl.classList.remove("err");
+      stEl.textContent = "Saving...";
+    }
+    try {
+      const resp = await fetch("/api/ref-packs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          folder,
+          overwrite,
+          notes: notesRaw || null,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `Failed to save pack (HTTP ${resp.status})`);
+      form.reset();
+      if (stEl) {
+        stEl.classList.remove("err");
+        stEl.textContent = `Saved "${data.name}" (${data.audio_count} audio file(s)).`;
+      }
+      await refreshRefPacks();
+    } catch (err) {
+      if (stEl) {
+        stEl.classList.add("err");
+        stEl.textContent = `Error: ${err.message}`;
+      }
+    }
+  });
+
   // ---------------- Live Bounce Gateway Sync (SSE + Fallback Poll + Toast) ----------------
   const knownSnapIds = new Set();
   let toastHideTimer = null;
@@ -2272,6 +2526,7 @@
     };
   }
 
+  refreshRefPacks();
   refreshSnapshots().then((list) => {
     (list || []).forEach((s) => knownSnapIds.add(s.id));
     connectLiveEvents();
