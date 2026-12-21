@@ -1,5 +1,6 @@
 # dropcheck
 
+[![PyPI](https://img.shields.io/pypi/v/dropcheck.svg)](https://pypi.org/project/dropcheck/)
 [![CI](https://github.com/burner-of-the-coal/dropcheck/actions/workflows/ci.yml/badge.svg)](https://github.com/burner-of-the-coal/dropcheck/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981.svg)](LICENSE)
@@ -40,25 +41,27 @@ Drop **one** stereo WAV/FLAC/MP3 with zero required settings:
 Requires Python 3.11+ and `ffmpeg` on `PATH` (`brew install ffmpeg` on macOS, `apt install ffmpeg` on Linux, or `pip install imageio-ffmpeg`).
 
 ```bash
-# Clone & run locally (works today before PyPI publication)
-git clone https://github.com/burner-of-the-coal/dropcheck.git && cd dropcheck
-uv sync --all-extras
-uv run dropcheck ui          # Launches http://127.0.0.1:8765 (localhost-only, Host/Origin guarded)
+# Instant launch from PyPI (no clone needed)
+uvx dropcheck ui             # Launches http://127.0.0.1:8765 (localhost-only, Host/Origin guarded)
+
+# Or install permanently
+pipx install dropcheck && dropcheck ui
+# pip install dropcheck
 
 # Live zero-drag DAW bounce loop (optional 2nd terminal):
-uv run dropcheck watch ~/Bounces --profile club
+dropcheck watch ~/Bounces --profile club
 # Export from any DAW -> auto-audit + regression diff -> live SSE toast -> one-click Blind A/B in Tab 2
 
-# Once published to PyPI (no clone needed):
-# uvx dropcheck ui
-# pipx install dropcheck && dropcheck ui
-
 # Or use the CLI directly (BPM & Key auto-detect when omitted)
-uv run dropcheck kb kick.wav bass.wav --key Gm --bass-style rolling_16th
-uv run dropcheck ab create mix_v13.wav mix_v14.wav ref.flac --out ./blind_pack
-uv run dropcheck release master.wav --target distrokid
-uv run dropcheck audit --stems ./stems/ --master master.wav --refs ./refs/ --save-workspace
-uv run dropcheck grid 138.0
+dropcheck kb kick.wav bass.wav --key Gm --bass-style rolling_16th
+dropcheck ab create mix_v13.wav mix_v14.wav ref.flac --out ./blind_pack
+dropcheck release master.wav --target distrokid
+dropcheck audit --stems ./stems/ --master master.wav --refs ./refs/ --save-workspace
+dropcheck grid 138.0
+
+# From source (development):
+git clone https://github.com/burner-of-the-coal/dropcheck.git && cd dropcheck
+uv sync --all-extras && uv run dropcheck ui
 ```
 
 > **Local-only security:** `dropcheck ui` binds strictly to `127.0.0.1` (refusing `0.0.0.0`) and enforces a pure-ASGI localhost `Host` + `Origin` / `Referer` / `Sec-Fetch-Site` allowlist middleware to block cross-origin form POSTs and DNS rebinding attacks. Because the optional advanced fields accept local filesystem paths on your studio machine, always run it locally for single-user use.

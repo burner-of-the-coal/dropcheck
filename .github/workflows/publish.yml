@@ -1,0 +1,77 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Verify & build distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check Studio JS syntax
+        run: node --check src/dropcheck/web/static/app.js
+      - name: Verify release tag matches package version
+        run: |
+          python3 -c '
+          import os, tomllib
+          tag = os.environ["GITHUB_REF_NAME"]
+          ver = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          assert tag == f"v{ver}", f"Tag {tag!r} does not match pyproject.toml version v{ver}"
+          print(f"Verified release tag matches pyproject.toml: {tag}")
+          '
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Run full test suite
+        run: |
+          uv sync --all-extras --locked
+          uv run pytest -q
+      - name: Build wheel & sdist
+        run: uv build
+      - name: Verify Studio static assets in wheel
+        run: |
+          python3 -c '
+          import glob, zipfile
+          whls = glob.glob("dist/*.whl")
+          assert len(whls) == 1, f"Expected 1 wheel, got {whls}"
+          with zipfile.ZipFile(whls[0]) as zf:
+              names = set(zf.namelist())
+          for asset in (
+              "dropcheck/web/static/index.html",
+              "dropcheck/web/static/app.js",
+              "dropcheck/web/static/styles.css",
+          ):
+              assert asset in names, f"Missing packaged static asset: {asset}"
+          '
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+  pypi-publish:
+    name: Publish to PyPI (Trusted Publisher)
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/dropcheck
+    permissions:
+      id-token: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
