@@ -12,9 +12,16 @@ import numpy as np
 import pytest
 
 from dropcheck.core.beatgrid import bar_sample, tempo_grid_ms
-from dropcheck.core.cancel import CancelToken, JobCancelledError, bind_cancel_token
+from dropcheck.core.cancel import (
+    CancelToken,
+    JobCancelledError,
+    _windows_pid_is_alive,
+    bind_cancel_token,
+    is_pid_alive,
+)
 from dropcheck.core.io import run_subprocess, write_pcm24_wav
 from dropcheck.core.master_qc import (
+    apply_codec_results,
     audit_predrop_vacuum,
     check_release_readiness,
     detect_boundary_seams,
@@ -300,11 +307,171 @@ def test_cancel_token_kills_running_subprocess():
         time.sleep(0.02)
     assert len(pids) == 1
     pid = pids[0]
+    assert is_pid_alive(pid) is True
 
     killed = tok.cancel()
     assert killed == 1
     th.join(timeout=2.0)
     assert not th.is_alive()
     assert len(exc_box) == 1 and isinstance(exc_box[0], JobCancelledError)
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    deadline = time.monotonic() + 5.0
+    while is_pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert is_pid_alive(pid) is False
+
+
+def test_is_pid_alive_cross_platform_and_windows_kernel32():
+    assert is_pid_alive(os.getpid()) is True
+    assert is_pid_alive(0) is False
+    assert is_pid_alive(-42) is False
+
+    class _FakeKernel32:
+        def __init__(
+            self,
+            *,
+            open_results,
+            wait_result=0,
+            wait_err=0,
+            exit_code=0,
+            exit_ok=True,
+            exit_err=0,
+        ):
+            self._open_iter = iter(open_results)
+            self._wait_result = wait_result
+            self._wait_err = wait_err
+            self._exit_code = exit_code
+            self._exit_ok = exit_ok
+            self._exit_err = exit_err
+            self._last_err = 0
+            self.open_calls: list[tuple[int, bool, int]] = []
+            self.wait_calls: list[tuple[int, int]] = []
+            self.closed: list[int] = []
+
+        def OpenProcess(self, access, inherit, pid):
+            self.open_calls.append((access, inherit, pid))
+            handle, err = next(self._open_iter)
+            self._last_err = err
+            return handle
+
+        def WaitForSingleObject(self, handle, timeout_ms):
+            self.wait_calls.append((handle, timeout_ms))
+            if self._wait_result == 0xFFFFFFFF:
+                self._last_err = self._wait_err
+            return self._wait_result
+
+        def GetExitCodeProcess(self, handle, out_ptr):
+            if self._exit_ok:
+                out_ptr._obj.value = self._exit_code
+                return 1
+            self._last_err = self._exit_err
+            return 0
+
+        def CloseHandle(self, handle):
+            self.closed.append(handle)
+            return 1
+
+        def get_last_error(self):
+            return self._last_err
+
+    # 0. Out-of-range Windows DWORD PID returns False without calling OpenProcess
+    k_unused = _FakeKernel32(open_results=[])
+    assert _windows_pid_is_alive(0, kernel32=k_unused) is False
+    assert _windows_pid_is_alive(0x1_0000_0000, kernel32=k_unused) is False
+    assert k_unused.open_calls == []
+
+    # 1. Running process (WAIT_TIMEOUT) -> alive, exact access/inherit/timeout checked, handle closed
+    k_alive = _FakeKernel32(open_results=[(101, 0)], wait_result=0x00000102)
+    assert _windows_pid_is_alive(1234, kernel32=k_alive) is True
+    assert k_alive.open_calls == [(0x00100000, False, 1234)]
+    assert k_alive.wait_calls == [(101, 0)]
+    assert k_alive.closed == [101]
+
+    # 2. Terminated-but-unclosed process (WAIT_OBJECT_0) -> dead, handle closed
+    k_dead_handle = _FakeKernel32(open_results=[(102, 0)], wait_result=0x00000000)
+    assert _windows_pid_is_alive(1234, kernel32=k_dead_handle) is False
+    assert k_dead_handle.wait_calls == [(102, 0)]
+    assert k_dead_handle.closed == [102]
+
+    # 3. WAIT_FAILED (0xFFFFFFFF) must raise (no silent False) and still close handle
+    k_wait_fail = _FakeKernel32(open_results=[(109, 0)], wait_result=0xFFFFFFFF, wait_err=6)
+    with pytest.raises(OSError):
+        _windows_pid_is_alive(1234, kernel32=k_wait_fail)
+    assert k_wait_fail.closed == [109]
+
+    # 4. Already reaped PID (ERROR_INVALID_PARAMETER = 87) -> dead
+    k_reaped = _FakeKernel32(open_results=[(0, 87)])
+    assert _windows_pid_is_alive(1234, kernel32=k_reaped) is False
+    assert k_reaped.closed == []
+
+    # 5. Unexpected OpenProcess error (non-5, non-87) must raise (no silent False)
+    k_open_err = _FakeKernel32(open_results=[(0, 1450)])
+    with pytest.raises(OSError):
+        _windows_pid_is_alive(1234, kernel32=k_open_err)
+    assert k_open_err.closed == []
+
+    # 6. SYNCHRONIZE denied (5), fallback PROCESS_QUERY_LIMITED_INFORMATION returns STILL_ACTIVE (259) -> alive
+    k_fallback_alive = _FakeKernel32(open_results=[(0, 5), (103, 0)], exit_code=259)
+    assert _windows_pid_is_alive(1234, kernel32=k_fallback_alive) is True
+    assert k_fallback_alive.open_calls == [(0x00100000, False, 1234), (0x1000, False, 1234)]
+    assert k_fallback_alive.closed == [103]
+
+    # 7. SYNCHRONIZE denied (5), fallback returns non-STILL_ACTIVE exit code -> dead
+    k_fallback_dead = _FakeKernel32(open_results=[(0, 5), (104, 0)], exit_code=1)
+    assert _windows_pid_is_alive(1234, kernel32=k_fallback_dead) is False
+    assert k_fallback_dead.closed == [104]
+
+    # 8. SYNCHRONIZE denied (5), GetExitCodeProcess fails (0) -> must raise (no silent True) and close handle
+    k_exit_fail = _FakeKernel32(open_results=[(0, 5), (105, 0)], exit_ok=False, exit_err=5)
+    with pytest.raises(OSError):
+        _windows_pid_is_alive(1234, kernel32=k_exit_fail)
+    assert k_exit_fail.closed == [105]
+
+    # 9. Both SYNCHRONIZE and QUERY denied (5) -> process exists (higher privilege) -> alive
+    k_access_denied = _FakeKernel32(open_results=[(0, 5), (0, 5)])
+    assert _windows_pid_is_alive(1234, kernel32=k_access_denied) is True
+    assert k_access_denied.closed == []
+
+    # 10. SYNCHRONIZE denied (5), then exited before QUERY (87) -> dead
+    k_raced_exit = _FakeKernel32(open_results=[(0, 5), (0, 87)])
+    assert _windows_pid_is_alive(1234, kernel32=k_raced_exit) is False
+    assert k_raced_exit.closed == []
+
+    # 11. SYNCHRONIZE denied (5), then unexpected error on QUERY -> raises
+    k_fallback_err = _FakeKernel32(open_results=[(0, 5), (0, 1450)])
+    with pytest.raises(OSError):
+        _windows_pid_is_alive(1234, kernel32=k_fallback_err)
+    assert k_fallback_err.closed == []
+
+    # 12. Injected kernel32 missing get_last_error fails loudly (no silent lambda: 0)
+    with pytest.raises(AttributeError):
+        _windows_pid_is_alive(1234, kernel32=object())
+
+
+def test_missing_codec_encoder_reports_explicit_unavailable_info():
+    base_rel = {
+        "target": "distrokid",
+        "checks": {
+            "true_peak_within_ceiling": True,
+            "zero_clipped_samples": True,
+            "sub_mono_safe": True,
+            "clean_outro_tail": True,
+        },
+        "gate_details": [],
+    }
+    merged = apply_codec_results(
+        base_rel,
+        {"aac_256k": -1.8, "vorbis_160k": None, "opus_160k": -1.7},
+        pending_keys=set(),
+        run_codecs=True,
+    )
+    by_id = {g["id"]: g for g in merged["gate_details"]}
+    assert merged["codecs_pending"] is False
+    assert merged["codecs_checked"] is True
+    assert merged["passed"] is True
+    assert by_id["aac_256k_no_clip"]["status"] == "pass"
+    assert by_id["aac_256k_no_clip"]["applicable"] is True
+    assert by_id["opus_160k_no_clip"]["status"] == "pass"
+    assert by_id["opus_160k_no_clip"]["applicable"] is True
+    assert by_id["vorbis_160k_no_clip"]["status"] == "info"
+    assert by_id["vorbis_160k_no_clip"]["applicable"] is False
+    assert "unavailable" in by_id["vorbis_160k_no_clip"]["detail"].lower()

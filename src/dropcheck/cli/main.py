@@ -9,9 +9,9 @@ from typing import Optional
 
 import typer
 from rich.console import Console
-from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from dropcheck import __version__
 from dropcheck.core.beatgrid import tempo_grid_ms
@@ -43,7 +43,7 @@ def _emit_json(data: dict, json_out: Path | None) -> None:
     else:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(txt)
-        console.print(f"[dim]Wrote JSON report to {escape(str(json_out))}[/dim]")
+        console.print(Text(f"Wrote JSON report to {json_out}", style="dim"))
 
 
 def _render_prescriptions(prescriptions: list[dict]) -> None:
@@ -82,7 +82,7 @@ def _render_phase(ph: dict) -> None:
     console.print(Panel("\n".join(lines), title="Kick + Bass Phase Microscope"))
 
 
-def _render_diff_table(res: dict, title: str | None = None) -> None:
+def _render_diff_table(res: dict, title: str | Text | None = None) -> None:
     hdr = title or f"Bounce Regression Diff (Improved: {res['n_improved']}, Regressed: {res['n_regressed']})"
     tbl = Table(title=hdr)
     tbl.add_column("Metric")
@@ -292,25 +292,29 @@ def audit(
     _render_prescriptions(report["prescriptions"])
     if saved_entry is not None:
         ws_path = (workspace.expanduser() if workspace else DEFAULT_WORKSPACE_DIR)
-        console.print(
-            f"[bold green]Saved workspace snapshot:[/bold green] {escape(str(saved_entry['label']))} "
-            f"([dim]{escape(str(saved_entry['id']))} → {escape(str(ws_path))}[/dim])"
-        )
+        console.print(Text.assemble(
+            ("Saved workspace snapshot: ", "bold green"),
+            str(saved_entry["label"]),
+            " (",
+            (f"{saved_entry['id']} → {ws_path}", "dim"),
+            ")",
+        ))
         if saved_entry.get("cached_clip_error"):
-            console.print(
-                f"[bold yellow]Warning:[/bold yellow] Active-drop clip caching failed "
-                f"({escape(str(saved_entry['cached_clip_error']))})"
-            )
+            console.print(Text.assemble(
+                ("Warning: ", "bold yellow"),
+                f"Active-drop clip caching failed ({saved_entry['cached_clip_error']})",
+            ))
         if saved_entry.get("prev_diff_error"):
-            console.print(
-                f"[bold yellow]Warning:[/bold yellow] {escape(str(saved_entry['prev_diff_error']))}"
-            )
+            console.print(Text.assemble(
+                ("Warning: ", "bold yellow"),
+                str(saved_entry["prev_diff_error"]),
+            ))
         if saved_entry.get("diff_vs_prev"):
             d_prev = saved_entry["diff_vs_prev"]
             _render_diff_table(
                 d_prev,
-                title=(
-                    f"Auto-Diff: {escape(str(saved_entry.get('prev_label')))} → {escape(str(saved_entry['label']))} "
+                title=Text(
+                    f"Auto-Diff: {saved_entry.get('prev_label')} → {saved_entry['label']} "
                     f"(Improved: {d_prev['n_improved']}, Regressed: {d_prev['n_regressed']})"
                 ),
             )
@@ -319,47 +323,53 @@ def audit(
 
 def _render_watch_event(kind: str, payload: dict) -> None:
     if kind == "detected":
-        console.print(
-            f"[cyan]→ Stabilized {escape(str(payload['kind']))}:[/cyan] "
-            f"[bold]{escape(str(payload['label']))}[/bold] — running audit..."
-        )
+        console.print(Text.assemble(
+            (f"→ Stabilized {payload['kind']}:", "cyan"),
+            " ",
+            (str(payload["label"]), "bold"),
+            " — running audit...",
+        ))
     elif kind == "ingested":
         rep = payload.get("report") or {}
         ebu = rep.get("master_ebur128") or {}
         ph = rep.get("phase") or {}
-        parts = [
-            f"[bold green]✓ Ingested {escape(str(payload['snapshot_label']))}[/bold green] "
-            f"([dim]{escape(str(payload['snapshot_id']))}[/dim])"
-        ]
+        line = Text.assemble(
+            (f"✓ Ingested {payload['snapshot_label']}", "bold green"),
+            " (",
+            (str(payload["snapshot_id"]), "dim"),
+            ")",
+        )
         if ebu.get("lufs") is not None:
-            parts.append(f"{ebu['lufs']:.2f} LUFS / {ebu.get('true_peak_db', 0.0):+.2f} dBTP")
+            line.append(f"  |  {ebu['lufs']:.2f} LUFS / {ebu.get('true_peak_db', 0.0):+.2f} dBTP")
         if ph.get("handoff_phase_deg") is not None:
-            parts.append(f"K+B {ph['handoff_phase_signed_deg']:+.1f}° ({ph['status']})")
-        console.print("  |  ".join(parts))
+            line.append(f"  |  K+B {ph['handoff_phase_signed_deg']:+.1f}° ({ph['status']})")
+        console.print(line)
         summ = payload.get("summary") or {}
         if summ.get("cached_clip_error"):
-            console.print(
-                f"[bold yellow]Warning:[/bold yellow] Active-drop clip caching failed "
-                f"({escape(str(summ['cached_clip_error']))})"
-            )
+            console.print(Text.assemble(
+                ("Warning: ", "bold yellow"),
+                f"Active-drop clip caching failed ({summ['cached_clip_error']})",
+            ))
         if summ.get("prev_diff_error"):
-            console.print(
-                f"[bold yellow]Warning:[/bold yellow] {escape(str(summ['prev_diff_error']))}"
-            )
+            console.print(Text.assemble(
+                ("Warning: ", "bold yellow"),
+                str(summ["prev_diff_error"]),
+            ))
         d_prev = payload.get("diff_vs_prev")
         if isinstance(d_prev, dict):
             _render_diff_table(
                 d_prev,
-                title=(
-                    f"Bounce Diff: {escape(str(payload.get('prev_label')))} → {escape(str(payload['snapshot_label']))} "
+                title=Text(
+                    f"Bounce Diff: {payload.get('prev_label')} → {payload['snapshot_label']} "
                     f"(Improved: {d_prev['n_improved']}, Regressed: {d_prev['n_regressed']})"
                 ),
             )
     elif kind == "error":
-        console.print(
-            f"[bold red]✕ Failed ingesting {escape(str(payload.get('label')))}:[/bold red] "
-            f"{escape(str(payload.get('error')))}"
-        )
+        console.print(Text.assemble(
+            (f"✕ Failed ingesting {payload.get('label')}:", "bold red"),
+            " ",
+            str(payload.get("error")),
+        ))
 
 
 @app.command()
@@ -385,19 +395,31 @@ def watch(
     """Watch a DAW bounce folder with debounced file-stability detection, auto-audit, auto-diff, and live Studio sync."""
     watch_dir = folder.expanduser()
     if not watch_dir.exists() or not watch_dir.is_dir():
-        console.print(f"[bold red]Watch folder not found:[/bold red] {watch_dir}")
+        console.print(Text.assemble(
+            ("Watch folder not found: ", "bold red"),
+            str(watch_dir),
+        ))
         raise typer.Exit(code=2)
 
     ws_dir = workspace.expanduser() if workspace else DEFAULT_WORKSPACE_DIR
-    dest_line = (
-        f"Studio API: [cyan]{escape(str(studio_url))}[/cyan]"
+    dest_prefix, dest_val = (
+        ("Studio API: ", str(studio_url))
         if studio_url
-        else f"Workspace: [cyan]{escape(str(ws_dir))}[/cyan]"
+        else ("Workspace: ", str(ws_dir))
     )
     console.print(Panel(
-        f"Watching [bold cyan]{escape(str(watch_dir.resolve()))}[/bold cyan] (debounce {debounce:.1f}s · poll {poll_interval:.2f}s)\n"
-        f"{dest_line}\n"
-        "[dim]Drop any DAW master bounce or stem subfolder here — half-written WAVs are held until stable. Ctrl+C to stop.[/dim]",
+        Text.assemble(
+            "Watching ",
+            (str(watch_dir.resolve()), "bold cyan"),
+            f" (debounce {debounce:.1f}s · poll {poll_interval:.2f}s)\n",
+            dest_prefix,
+            (dest_val, "cyan"),
+            "\n",
+            (
+                "Drop any DAW master bounce or stem subfolder here — half-written WAVs are held until stable. Ctrl+C to stop.",
+                "dim",
+            ),
+        ),
         title="dropcheck Bounce Watch",
     ))
 
@@ -419,7 +441,7 @@ def watch(
             on_event=_render_watch_event,
         )
     except ValueError as exc:
-        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        console.print(Text.assemble(("Error: ", "bold red"), str(exc)))
         raise typer.Exit(code=2) from exc
     except KeyboardInterrupt:
         console.print("\n[dim]Stopped watching.[/dim]")
@@ -645,10 +667,10 @@ def doctor(
         for c in report["checks"]:
             col = color[c["status"]]
             tbl.add_row(
-                escape(c["name"]),
+                Text(c["name"]),
                 f"[bold {col}]{c['status']}[/bold {col}]",
-                escape(c["detail"]),
-                escape(c["hint"] or ""),
+                Text(c["detail"]),
+                Text(c["hint"] or ""),
             )
         console.print(tbl)
         col = color[report["status"]]

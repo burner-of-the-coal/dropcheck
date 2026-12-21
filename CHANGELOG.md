@@ -2,6 +2,16 @@
 
 All notable changes to `dropcheck` are documented in this file.
 
+## [0.6.1] - 2026-12-21
+
+### Added
+- **Studio UI V1/V4 Workspace Polish**: Added V1/V4 status pills (`Cached clip`, `Master updated`, `Clip warn`, `Diff warn`) using custom `#dc-tooltip` popovers (zero native `title` regressions), 1-click `vs Latest` and persistent arbitrary `Compare A vs B` snapshot diffing, inline Tab 2 Auto-Queue error notices with tightest `Adjust Clip Bars` hints, `/api/workspace/snapshots` alias behind the unchanged localhost `Host`/`Origin`/`Referer`/`Sec-Fetch-Site` guard, and strict zero-spoiler redaction on anonymous `/api/ab/from-snapshots` exception paths (both sync and async).
+
+### Fixed
+- **Windows Rich markup & backslash paths (`cli/main.py`)**: Replaced inline markup string interpolation in `doctor`, `audit`, `watch`, `_render_watch_event`, `_emit_json`, and `_render_diff_table` with `rich.text.Text` / `Text.assemble(...)` so Windows paths containing `\[` (e.g., `C:\Tracks\[WIP]\ws`) or trailing backslashes (`Z:\`) are never mangled by Rich's markup parser.
+- **Cross-platform subprocess liveness check (`cancel.py`, `web/app.py`)**: Added 64-bit-safe Win32 `kernel32` `is_pid_alive(pid)` (`OpenProcess` + `WaitForSingleObject` / `GetExitCodeProcess` with explicit error handling and handle cleanup) alongside POSIX `os.kill(pid, 0)`, fixing Windows CI cancel verification and Studio lockfile liveness checks.
+- **macOS Homebrew `ffmpeg` missing-encoder test honesty (`test_web_and_mcp.py`, `test_master_qc_truth.py`)**: Explicitly verifies compiled-in vs unavailable codecs (`status="info"`, `applicable=False`) on macOS builds lacking `libvorbis` while enforcing full AAC/Vorbis/Opus coverage on Linux CI.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added

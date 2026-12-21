@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -14,9 +15,25 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from dropcheck.core.io import run_subprocess, write_pcm24_wav
+from dropcheck.core.cancel import is_pid_alive
+from dropcheck.core.doctor import parse_encoders
+from dropcheck.core.io import require_ffmpeg, run_subprocess, write_pcm24_wav
+from dropcheck.core.master_qc import STREAMING_CODECS
 from dropcheck.mcp.server import build_mcp_server
 from dropcheck.web.app import create_app
+
+
+def _available_non_experimental_encoders() -> set[str]:
+    exe = require_ffmpeg("ffmpeg")
+    proc = subprocess.run(
+        [exe, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return {name for name, is_exp in parse_encoders(proc.stdout or "").items() if not is_exp}
 
 SR = 48000
 
@@ -297,9 +314,27 @@ def test_progressive_quick_job_and_true_subprocess_cancel(tmp_path):
     rel = final_job["result"]["release_qc"]
     assert rel["codecs_pending"] is False
     assert rel["codecs_checked"] is True
+    avail_encoders = _available_non_experimental_encoders()
+    assert "aac" in avail_encoders
+    if sys.platform.startswith("linux") and os.environ.get("CI"):
+        assert all(codec in avail_encoders for _, codec, *_ in STREAMING_CODECS), (
+            f"Linux CI ffmpeg must include all streaming encoders; got {sorted(avail_encoders)}"
+        )
     assert rel["codec_roundtrip_tp_dbtp"]["aac_256k"] is not None
-    assert rel["codec_roundtrip_tp_dbtp"]["vorbis_160k"] is not None
-    assert rel["codec_roundtrip_tp_dbtp"]["opus_160k"] is not None
+    gate_by_id = {g["id"]: g for g in rel["gate_details"]}
+    for key, codec, *_ in STREAMING_CODECS:
+        gate = gate_by_id[f"{key}_no_clip"]
+        if codec in avail_encoders:
+            assert rel["codec_roundtrip_tp_dbtp"][key] is not None, f"Expected {key} ({codec}) measurement"
+            assert gate["applicable"] is True
+            assert gate["status"] == "pass"
+        else:
+            # Explicit non-silent unavailable reporting when host ffmpeg omits optional encoder
+            # (e.g. Homebrew ffmpeg 9.1+ on macOS built without libvorbis).
+            assert rel["codec_roundtrip_tp_dbtp"][key] is None
+            assert gate["applicable"] is False
+            assert gate["status"] == "info"
+            assert "unavailable" in gate["detail"].lower()
     assert rel["passed"] is True
 
     # 2. True subprocess cancel: kill active tracked Popen immediately & keep worker pool unblocked!
@@ -319,13 +354,16 @@ def test_progressive_quick_job_and_true_subprocess_cancel(tmp_path):
         time.sleep(0.02)
     assert len(pids) == 1
     child_pid = pids[0]
+    assert is_pid_alive(child_pid) is True
 
     r_cancel = client.post(f"/api/jobs/{slow_id}/cancel")
     assert r_cancel.status_code == 200
     assert r_cancel.json()["status"] == "cancelled"
     assert r_cancel.json()["terminated_processes"] >= 1
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
+    deadline = time.monotonic() + 5.0
+    while is_pid_alive(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert is_pid_alive(child_pid) is False
 
     # Worker pool remains healthy and immediately executes a fresh job!
     r_next = client.post("/api/quick", data={"master_path": str(fx["master"]), "target": "club", "async_job": "true"})

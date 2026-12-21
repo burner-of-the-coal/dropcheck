@@ -12,6 +12,7 @@ import time
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 from typer.testing import CliRunner
 
 from dropcheck.cli import main as cli_main
@@ -571,15 +572,91 @@ def test_cli_json_file_and_table(monkeypatch, tmp_path):
 
 def test_cli_bracketed_workspace_path_is_not_parsed_as_rich_markup(monkeypatch, tmp_path):
     fake_ffmpeg(monkeypatch)
-    monkeypatch.setattr(cli_main, "console", Console(width=400, markup=True))
-    ws = tmp_path / "[/wip]" / "ws"  # contains a literal rich closing tag
+    monkeypatch.setattr(cli_main, "console", Console(width=400, height=50, markup=True))
+    ws = tmp_path / "[/wip]" / "ws"  # contains a literal rich closing tag (and `\[\wip]` on Windows)
     ws.mkdir(parents=True)
     out = tmp_path / "[/wip]" / "report.json"
     res = runner.invoke(app, ["doctor", "--workspace", str(ws), "--port", str(free_port()), "--json", str(out)])
     assert res.exit_code == 0, (res.output, res.exception)
-    assert str(ws) in res.stdout.replace("\n", "")
-    assert str(out) in res.stdout.replace("\n", "")  # "Wrote JSON report to ..." also escaped
+    plain = Text.from_ansi(res.stdout).plain.replace("\n", "")
+    assert str(ws) in plain
+    assert str(out) in plain  # "Wrote JSON report to ..." also preserves literal brackets/backslashes
     assert json.loads(out.read_text())["workspace"] == str(ws)
+
+
+def test_cli_windows_backslash_bracket_paths_preserve_backslashes(monkeypatch, tmp_path):
+    """Regression: Rich's `escape()` misses `\\[` before non-tag brackets like `[WIP]` or `\\wip]`
+    and mishandles trailing backslashes (`C:\\`, `\\\\`, `\\\\\\`). Verify `doctor`, `_emit_json`,
+    `_render_watch_event`, and `watch` preserve every literal backslash, bracket, and emoji code
+    verbatim via `rich.text.Text` / `Text.assemble` under `force_terminal=True` and `FORCE_COLOR=1`."""
+    tricky_strings = [
+        r"C:\Tracks\[WIP]\ws",
+        r"C:\Tracks\[142BPM]\ws",
+        r"C:\Tracks\[\wip]\ws",
+        r"C:\Tracks\[/wip]\ws",
+        r"C:\Tracks\[bold]\ws",
+        r"C:\Tracks\\[WIP]\ws",
+        "C:\\",
+        "Z:\\\\",
+        "Z:\\\\\\",
+        "[/dim] :100:",
+    ]
+
+    # 1. `doctor` table + `_emit_json` under force_terminal=True
+    fake_report = {
+        "status": dr.PASS,
+        "workspace": r"C:\Tracks\[WIP]\ws",
+        "n_pass": 1,
+        "n_warn": 0,
+        "n_fail": 0,
+        "n_skip": 0,
+        "checks": [
+            {
+                "name": "workspace",
+                "status": dr.PASS,
+                "detail": " | ".join(tricky_strings[:6]),
+                "hint": " | ".join(tricky_strings[6:]),
+            }
+        ],
+    }
+    monkeypatch.setattr(cli_main, "run_doctor", lambda **_kw: fake_report)
+    monkeypatch.setattr(cli_main, "console", Console(width=400, height=50, markup=True, force_terminal=True))
+    out = tmp_path / "[WIP]" / "report.json"
+    res = runner.invoke(app, ["doctor", "--json", str(out)])
+    assert res.exit_code == 0, (res.output, res.exception)
+    plain = Text.from_ansi(res.stdout).plain.replace("\n", "")
+    for expected in tricky_strings:
+        assert expected in plain, f"Missing {expected!r} in doctor output"
+    assert str(out) in plain
+
+    # 2. `_render_watch_event` with Windows paths + 1/2/3 trailing backslashes under force_terminal=True
+    rec = Console(record=True, width=400, height=50, markup=True, force_terminal=True)
+    monkeypatch.setattr(cli_main, "console", rec)
+    for trail in ("C:\\", "Z:\\\\", "Z:\\\\\\", r"C:\Tracks\[WIP]\ws", "[/dim] :100:"):
+        cli_main._render_watch_event("detected", {"kind": "master_file", "label": trail})
+        cli_main._render_watch_event(
+            "ingested",
+            {
+                "snapshot_id": trail,
+                "snapshot_label": trail,
+                "report": {},
+                "summary": {"cached_clip_error": trail, "prev_diff_error": trail},
+                "diff_vs_prev": None,
+            },
+        )
+        cli_main._render_watch_event("error", {"label": trail, "error": trail})
+    rendered = rec.export_text()
+    # Trailing backslashes & `\[` brackets must neither be dropped nor doubled in any event kind
+    for trail in ("C:\\", "Z:\\\\", "Z:\\\\\\", r"C:\Tracks\[WIP]\ws", "[/dim] :100:"):
+        assert f"→ Stabilized master_file: {trail} — running audit..." in rendered
+        assert f"✓ Ingested {trail} ({trail})" in rendered
+        assert f"✕ Failed ingesting {trail}: {trail}" in rendered
+
+    # 3. `watch` missing-folder error preserves trailing backslashes & brackets without MarkupError
+    missing_path = str(tmp_path / "[WIP]" / "missing") + "\\"
+    r_missing = runner.invoke(app, ["watch", missing_path])
+    assert r_missing.exit_code == 2, (r_missing.output, r_missing.exception)
+    assert f"Watch folder not found: {missing_path}" in Text.from_ansi(r_missing.stdout).plain
 
 
 def test_cli_exit_1_on_failure_with_json(monkeypatch, tmp_path):

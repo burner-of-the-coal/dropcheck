@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import math
 import os
 import re
@@ -26,7 +27,7 @@ from pydantic import BaseModel
 from dropcheck import __version__
 from dropcheck.core.beatgrid import tempo_grid_ms
 from dropcheck.core.blind_ab import create_blind_session, reveal_blind_session
-from dropcheck.core.cancel import CancelToken, JobCancelledError, bind_cancel_token
+from dropcheck.core.cancel import CancelToken, JobCancelledError, bind_cancel_token, is_pid_alive
 from dropcheck.core.diff import diff_audits
 from dropcheck.core.io import DEFAULT_SR, write_pcm24_wav
 from dropcheck.core.master_qc import check_release_readiness
@@ -34,6 +35,11 @@ from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit, run
 from dropcheck.core.workspace import WorkspaceStore, is_master_stale, sanitize_json
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger(__name__)
+_ANON_AB_GENERIC_ERROR = (
+    "Unable to build anonymous Blind A/B queue from workspace bounces. "
+    "Check that cached clips or bounce audio files are readable on disk."
+)
 _MAX_PREVIEW_SESSIONS = 6
 _MAX_AB_SESSIONS = 6
 _MAX_JOB_HISTORY = 32
@@ -183,17 +189,11 @@ def _parse_optional_int(raw: str | int | None) -> int | None:
 
 
 def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
     try:
-        os.kill(pid, 0)
+        return is_pid_alive(pid)
+    except OSError as exc:
+        logger.warning("Could not probe PID %s during temp cleanup: %s", pid, exc)
         return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
 
 
 def _cleanup_orphaned_temp_dirs(work_root: Path) -> None:
@@ -901,6 +901,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/snapshots")
+    @app.get("/api/workspace/snapshots")
     def api_snapshots() -> list[dict]:
         return _sanitize_json(workspace.list_summaries())
 
@@ -1079,6 +1080,14 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
+            if payload.snapshot_ids is None:
+                logger.warning("Anonymous Blind A/B snapshot selection failed: %s", exc, exc_info=True)
+                raise HTTPException(status_code=400, detail=_ANON_AB_GENERIC_ERROR) from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            if payload.snapshot_ids is None:
+                logger.warning("Anonymous Blind A/B snapshot selection failed: %s", exc, exc_info=True)
+                raise HTTPException(status_code=400, detail=_ANON_AB_GENERIC_ERROR) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if len(selected) < 2:
@@ -1094,13 +1103,18 @@ def create_app(
         sess_dir = temp_root / sid
         tracks: list[tuple[str, Path, float | None]] = []
         used_paths: set[Path] = set()
+        exceeded_failures: list[tuple[dict, str, int | None]] = []
         for s in selected:
             rep = s.get("report") or {}
             ab_path, ab_source = workspace.resolve_ab_audio(s)
             if ab_path is None:
+                if payload.snapshot_ids is None:
+                    detail_msg = "One of the queued bounces has no readable cached clip or master audio file on disk."
+                else:
+                    detail_msg = f"Snapshot '{s.get('label', s.get('id'))}' has no readable cached clip or master audio file on disk."
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Snapshot '{s.get('label', s.get('id'))}' has no readable cached clip or master audio file on disk.",
+                    detail=detail_msg,
                 )
             if rep.get("bpm_confident") is False:
                 snap_bpm = None
@@ -1109,21 +1123,43 @@ def create_app(
 
             cached_bars = s.get("cached_clip_bars")
             cached_dur_s = s.get("cached_clip_dur_s")
-            bars_exceeded = (
-                isinstance(cached_bars, (int, float))
-                and not isinstance(cached_bars, bool)
-                and payload.clip_bars > float(cached_bars)
+            cached_bars_f: float | None = (
+                float(cached_bars)
+                if (
+                    isinstance(cached_bars, (int, float))
+                    and not isinstance(cached_bars, bool)
+                    and math.isfinite(cached_bars)
+                    and cached_bars > 0
+                )
+                else None
             )
+            cached_dur_f: float | None = (
+                float(cached_dur_s)
+                if (
+                    isinstance(cached_dur_s, (int, float))
+                    and not isinstance(cached_dur_s, bool)
+                    and math.isfinite(cached_dur_s)
+                    and cached_dur_s > 0
+                )
+                else None
+            )
+            bars_exceeded = cached_bars_f is not None and payload.clip_bars > cached_bars_f
             dur_exceeded = False
-            if isinstance(cached_dur_s, (int, float)) and not isinstance(cached_dur_s, bool) and cached_dur_s > 0:
+            ref_bpm: float | None = None
+            if cached_dur_f is not None:
                 ref_bpm = (
                     float(snap_bpm)
-                    if (isinstance(snap_bpm, (int, float)) and not isinstance(snap_bpm, bool) and snap_bpm > 0)
+                    if (
+                        isinstance(snap_bpm, (int, float))
+                        and not isinstance(snap_bpm, bool)
+                        and math.isfinite(snap_bpm)
+                        and snap_bpm > 0
+                    )
                     else (132.0 if s.get("cached_clip_bpm_source") == "default_132" else None)
                 )
                 if ref_bpm is not None:
                     needed_s = payload.clip_bars * 4.0 * 60.0 / ref_bpm
-                    if needed_s > float(cached_dur_s) + 0.15:
+                    if needed_s > cached_dur_f + 0.15:
                         dur_exceeded = True
 
             if ab_source == "cached_clip" and not s.get("cached_clip_full_source", False) and (bars_exceeded or dur_exceeded):
@@ -1153,16 +1189,19 @@ def create_app(
                 ):
                     ab_path = live_master
                 else:
-                    lim_desc = f"{cached_bars:g} bars" if isinstance(cached_bars, (int, float)) else "cached window"
-                    if isinstance(cached_dur_s, (int, float)):
-                        lim_desc = f"{lim_desc} / {cached_dur_s:.1f}s"
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            f"Requested clip_bars={payload.clip_bars} exceeds cached clip length ({lim_desc}) "
-                            f"for snapshot '{s.get('label', s.get('id'))}' whose original master is stale or unavailable."
-                        ),
-                    )
+                    lim_desc = f"{cached_bars_f:g} bars" if cached_bars_f is not None else "cached window"
+                    if cached_dur_f is not None:
+                        lim_desc = f"{lim_desc} / {cached_dur_f:.1f}s"
+                    caps: list[int] = []
+                    if cached_bars_f is not None:
+                        caps.append(math.floor(cached_bars_f))
+                    if cached_dur_f is not None and ref_bpm is not None:
+                        dur_bars = cached_dur_f * ref_bpm / 240.0
+                        if math.isfinite(dur_bars):
+                            caps.append(math.floor(dur_bars))
+                    bounce_cap = min(caps) if caps else None
+                    exceeded_failures.append((s, lim_desc, bounce_cap))
+                    continue
             if ab_path in used_paths:
                 raise HTTPException(
                     status_code=400,
@@ -1170,6 +1209,34 @@ def create_app(
                 )
             used_paths.add(ab_path)
             tracks.append((str(s["label"]), ab_path, float(snap_bpm) if snap_bpm else None))
+
+        if exceeded_failures:
+            if payload.snapshot_ids is None:
+                known_caps = [(cap, lim) for _, lim, cap in exceeded_failures if cap is not None]
+                if known_caps:
+                    min_cap, tight_lim_desc = min(known_caps, key=lambda x: x[0])
+                else:
+                    min_cap = None
+                    tight_lim_desc = exceeded_failures[0][1]
+                max_bars_hint = (
+                    f" Lower Drop Clip Length (bars) to {min_cap} or fewer to compare via cached clips."
+                    if (min_cap is not None and 1 <= min_cap < payload.clip_bars)
+                    else ""
+                )
+                detail_msg = (
+                    f"Requested clip_bars={payload.clip_bars} exceeds cached clip length ({tight_lim_desc}) "
+                    f"for a queued bounce whose original master is stale or unavailable.{max_bars_hint}"
+                )
+            else:
+                first_s, first_lim_desc, _ = exceeded_failures[0]
+                detail_msg = (
+                    f"Requested clip_bars={payload.clip_bars} exceeds cached clip length ({first_lim_desc}) "
+                    f"for snapshot '{first_s.get('label', first_s.get('id'))}' whose original master is stale or unavailable."
+                )
+            raise HTTPException(
+                status_code=400,
+                detail=detail_msg,
+            )
 
         def _work(
             progress_cb: Optional[Callable[[int, str], None]] = None,
@@ -1214,8 +1281,14 @@ def create_app(
                     "n_queued": len(anon_slots),
                     "slots": anon_slots,
                 }
-            except Exception:
+            except (JobCancelledError, HTTPException):
                 shutil.rmtree(sess_dir, ignore_errors=True)
+                raise
+            except Exception as exc:
+                shutil.rmtree(sess_dir, ignore_errors=True)
+                if payload.snapshot_ids is None:
+                    logger.warning("Anonymous Blind A/B queue build failed: %s", exc, exc_info=True)
+                    raise HTTPException(status_code=400, detail=_ANON_AB_GENERIC_ERROR) from exc
                 raise
 
         if payload.async_job:
@@ -1225,6 +1298,9 @@ def create_app(
         except HTTPException:
             raise
         except Exception as exc:
+            if payload.snapshot_ids is None:
+                logger.warning("Anonymous Blind A/B queue build failed: %s", exc, exc_info=True)
+                raise HTTPException(status_code=400, detail=_ANON_AB_GENERIC_ERROR) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/ab/{session_id}/audio/{slot}")

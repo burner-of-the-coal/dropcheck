@@ -345,7 +345,7 @@
       const files = dzState.get(key) || [];
       dz.classList.toggle("has-files", files.length > 0);
       listEl.innerHTML = files.map((f, idx) => `
-        <span class="file-chip">${esc(f.name)}<button type="button" data-rm="${idx}" title="Remove">×</button></span>
+        <span class="file-chip">${esc(f.name)}<button type="button" data-rm="${idx}" data-tip="Remove" aria-label="Remove">×</button></span>
       `).join("");
       listEl.querySelectorAll("button[data-rm]").forEach((b) => {
         b.addEventListener("click", (ev) => {
@@ -401,7 +401,7 @@
   }
 
   // ---------------- Live Non-Blocking Job Runner (XHR upload + Server Step Polling + Progressive Partial + Cancel) ----------------
-  async function runTrackedJob({ endpoint, formData, jsonBody, submitBtn, statusEl, progressEl, resultsEl, busyLabel, onPartial }) {
+  async function runTrackedJob({ endpoint, formData, jsonBody, submitBtn, statusEl, progressEl, resultsEl, busyLabel, onPartial, onError }) {
     const origLabel = submitBtn ? submitBtn.innerHTML : "";
     let activeXhr = null;
     let activeJobId = null;
@@ -559,6 +559,9 @@
         statusEl.classList.add("err");
         statusEl.textContent = `Error: ${err.message}`;
       }
+      if (typeof onError === "function") {
+        onError(err);
+      }
       return null;
     }
   }
@@ -699,7 +702,7 @@
 
   function renderPrescriptions(el, rxs, mentorCtx = null) {
     const mentorBtnHtml = mentorCtx
-      ? `<button type="button" class="btn secondary sm btn-mentor" title="Copy verified DSP measurements + hardware-synth mentoring prompt for Claude or ChatGPT">Copy for AI Mentor</button>`
+      ? `<button type="button" class="btn secondary sm btn-mentor" data-tip="Copy verified DSP measurements + hardware-synth mentoring prompt for Claude or ChatGPT">Copy for AI Mentor</button>`
       : "";
     if (!rxs || !rxs.length) {
       el.innerHTML = `
@@ -836,8 +839,8 @@
     const pendingCodecs = Boolean(isPartial || rel.codecs_pending);
 
     const bpmPill = d.bpm_confident
-      ? `<span class="badge info">${d.bpm} BPM${d.bpm_detected ? " (auto)" : ""}</span>`
-      : `<span class="badge muted" title="Non-4/4 or downtempo groove detected">~${d.bpm} BPM (non-4/4)</span>`;
+      ? `<span class="badge info">${esc(d.bpm)} BPM${d.bpm_detected ? " (auto)" : ""}</span>`
+      : `<span class="badge muted" data-tip="Non-4/4 or downtempo groove detected">~${esc(d.bpm)} BPM (non-4/4)</span>`;
 
     let bannerCls = rel.passed ? "pass" : "fail";
     let bannerTitle = rel.passed ? `✓ Meets ${targetName}` : `✕ Needs Attention Before Release`;
@@ -1140,23 +1143,59 @@
       btn.disabled = true;
       btn.textContent = "Blind A/B Latest";
       sum.textContent = "1 ingested bounce ready — drop 1 more bounce via `dropcheck watch` or `dropcheck audit --save-workspace` to unlock Blind A/B.";
+      clearAutoAbError();
     } else {
       btn.disabled = true;
       btn.textContent = "Blind A/B Latest";
       sum.innerHTML = "Run <code>dropcheck watch &lt;folder&gt;</code> or <code>dropcheck audit --save-workspace</code> to queue bounces automatically with zero filenames.";
+      clearAutoAbError();
     }
   }
   $("#ab-queue-count").addEventListener("change", () => updateAutoAbQueueUi(abEligibleCount));
 
-  async function loadAutoAbQueue({ reason = "Queued" } = {}) {
-    if (autoQueueBusy || abEligibleCount < 2) return false;
-    autoQueueBusy = true;
-    try {
-      abDeck.stop();
-      abSession = null;
-      abVerdicts = {};
-      $("#ab-revealed").classList.add("hidden");
+  function clearAutoAbError() {
+    const errEl = $("#ab-queue-error");
+    if (!errEl) return;
+    errEl.innerHTML = "";
+    errEl.classList.add("hidden");
+  }
 
+  function renderAutoAbError(msg) {
+    const errEl = $("#ab-queue-error");
+    if (!errEl) return;
+    const text = String(msg || "Unable to build Blind A/B queue.");
+    const showClipLenAction = /clip_bars|cached clip length/i.test(text);
+    errEl.innerHTML = `
+      <div class="inline-alert-body">
+        ${badge("fail", "QUEUE ERROR")}
+        <span>${esc(text)}</span>
+      </div>
+      ${showClipLenAction ? `<button type="button" class="btn secondary sm js-open-clip-bars">Adjust Clip Bars</button>` : ""}
+    `;
+    errEl.classList.remove("hidden");
+    const adjBtn = errEl.querySelector(".js-open-clip-bars");
+    if (adjBtn) {
+      adjBtn.addEventListener("click", () => {
+        const adv = $("#ab-form details.adv");
+        if (adv) adv.open = true;
+        const inp = $("#ab-form input[name='clip_bars']");
+        if (inp) {
+          inp.focus();
+          inp.select();
+        }
+      });
+    }
+  }
+
+  async function loadAutoAbQueue({ reason = "Queued" } = {}) {
+    if (autoQueueBusy) return false;
+    if (abEligibleCount < 2) {
+      clearAutoAbError();
+      return false;
+    }
+    autoQueueBusy = true;
+    clearAutoAbError();
+    try {
       const form = $("#ab-form");
       const modeVal = form.querySelector('input[name="mode"]')?.value || "linear115";
       const clipBars = parseInt(form.querySelector('input[name="clip_bars"]')?.value, 10) || 8;
@@ -1170,8 +1209,10 @@
         progressEl: $("#ab-progress-job"),
         resultsEl: $("#ab-room"),
         busyLabel: "Queueing Bounces...",
+        onError: (err) => renderAutoAbError(err.message),
       });
       if (!job) return false;
+      clearAutoAbError();
       return await activateAbSession(job.data, job.elapsed_s, job, reason);
     } finally {
       autoQueueBusy = false;
@@ -1184,6 +1225,7 @@
   $("#ab-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const form = e.target;
+    clearAutoAbError();
     abDeck.stop();
     abSession = null;
     abVerdicts = {};
@@ -1544,7 +1586,7 @@
       if (pb0) {
         const bars = Object.entries(pb0.shares_pct).slice(0, 5).map(([k, v]) => `
           <div class="blame-row">
-            <span class="blame-name" title="${esc(k)}">${esc(k)}</span>
+            <span class="blame-name" data-tip="${esc(k)}">${esc(k)}</span>
             <div class="blame-track"><div class="blame-fill" style="width:${Math.max(2, Math.min(100, v))}%"></div></div>
             <span class="blame-pct">${v}%</span>
           </div>
@@ -1573,7 +1615,73 @@
     drawGrooveHeatmap((data.drop_telemetry || {}).env5_16slot);
   }
 
-  function renderDiffTable(el, d) {
+  let sseWorkspaceError = null;
+  let fetchWorkspaceError = null;
+  let lastSnapshotList = [];
+  let diffSelectionPinned = false;
+
+  $("#diff-old").addEventListener("change", () => { diffSelectionPinned = true; });
+  $("#diff-new").addEventListener("change", () => { diffSelectionPinned = true; });
+
+  function renderWorkspaceErrorNotice() {
+    const msgs = [];
+    if (sseWorkspaceError) msgs.push(sseWorkspaceError);
+    if (fetchWorkspaceError && fetchWorkspaceError !== sseWorkspaceError) msgs.push(fetchWorkspaceError);
+    const combined = msgs.length ? msgs.join(" · ") : null;
+
+    const noticeEl = $("#workspace-error-notice");
+    const syncPill = $("#live-sync-pill");
+    if (syncPill) {
+      if (combined) {
+        syncPill.classList.add("has-warning");
+        syncPill.setAttribute("data-tip", "Workspace warning detected — open Tab 4 (Stem Audit & History) for details.");
+      } else {
+        syncPill.classList.remove("has-warning");
+        syncPill.setAttribute("data-tip", "Live watch-folder & CLI workspace sync (SSE)");
+      }
+    }
+    if (!noticeEl) return;
+    if (combined) {
+      noticeEl.innerHTML = `
+        <div class="inline-alert-body">
+          ${badge("warn", "WORKSPACE WARNING")}
+          <span>${esc(combined)}</span>
+        </div>
+      `;
+      noticeEl.classList.remove("hidden");
+      $("#diff-box").classList.remove("hidden");
+    } else {
+      noticeEl.innerHTML = "";
+      noticeEl.classList.add("hidden");
+      if (!lastSnapshotList.length) {
+        $("#diff-box").classList.add("hidden");
+      }
+    }
+  }
+
+  function setSseWorkspaceError(errMsg) {
+    sseWorkspaceError = errMsg ? String(errMsg) : null;
+    renderWorkspaceErrorNotice();
+  }
+
+  function setFetchWorkspaceError(errMsg) {
+    fetchWorkspaceError = errMsg ? String(errMsg) : null;
+    renderWorkspaceErrorNotice();
+  }
+
+  function renderDiffTable(el, d, meta = null) {
+    const headerHtml = (meta && meta.oldLabel && meta.newLabel)
+      ? `
+        <div class="diff-header-bar">
+          <span>Comparing <strong>${esc(meta.oldLabel)}</strong> → <strong>${esc(meta.newLabel)}</strong></span>
+          <span>
+            ${d.n_improved ? badge("improved", `+${d.n_improved} improved`) : ""}
+            ${d.n_regressed ? badge("regressed", `-${d.n_regressed} regressed`) : ""}
+            ${(!d.n_improved && !d.n_regressed) ? badge("unchanged", "No regressions") : ""}
+          </span>
+        </div>
+      `
+      : "";
     const rows = (d.changes || []).map((c) => `
       <tr>
         <td>${esc(c.metric)}</td>
@@ -1583,44 +1691,141 @@
         <td>${badge(c.status)}</td>
       </tr>
     `).join("");
-    el.innerHTML = `<table><thead><tr><th>Metric</th><th class="num">Old</th><th class="num">New</th><th class="num">Change</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table>`;
+    el.innerHTML = `${headerHtml}<table><thead><tr><th>Metric</th><th class="num">Old (A)</th><th class="num">New (B)</th><th class="num">Change</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  async function runSnapshotDiff(oldId, newId) {
+    if (!oldId || !newId) return;
+    if (oldId === newId) {
+      $("#diff-results").innerHTML = `<p class="hint">Select two different bounces (A and B) to compare.</p>`;
+      return;
+    }
+    try {
+      const resp = await fetch("/api/diff", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_id: oldId, new_id: newId }),
+      });
+      if (!resp.ok) {
+        let errMsg = `Diff failed (HTTP ${resp.status})`;
+        try {
+          const errData = await resp.json();
+          if (errData && errData.detail) errMsg = errData.detail;
+        } catch (_) {}
+        throw new Error(errMsg);
+      }
+      const d = await resp.json();
+      const oldMeta = lastSnapshotList.find((x) => x.id === oldId);
+      const newMeta = lastSnapshotList.find((x) => x.id === newId);
+      renderDiffTable($("#diff-results"), d, {
+        oldLabel: oldMeta ? oldMeta.label : oldId,
+        newLabel: newMeta ? newMeta.label : newId,
+      });
+    } catch (err) {
+      $("#diff-results").innerHTML = `<p class="status-msg err">Diff error: ${esc(err.message)}</p>`;
+    }
+  }
+
+  function renderSnapshotStatusPills(s) {
+    const pills = [];
+    const hasCachedClip = s.ab_source === "cached_clip" || s.has_cached_clip === true;
+    if (hasCachedClip) {
+      const clipDetail = [];
+      if (s.cached_clip_bars != null) clipDetail.push(`${s.cached_clip_bars} bars`);
+      if (s.cached_clip_dur_s != null) clipDetail.push(`${Number(s.cached_clip_dur_s).toFixed(1)}s`);
+      const detailTxt = clipDetail.length ? ` (${clipDetail.join(" / ")})` : "";
+      const tipText = `Active drop clip cached locally${detailTxt} so overwriting master.wav in place stays Blind-A/B comparable.`;
+      pills.push(`<span class="badge cached-clip" tabindex="0" data-tip="${esc(tipText)}">Cached clip</span>`);
+    }
+    if (s.master_stale === true) {
+      const staleTip = hasCachedClip
+        ? "master.wav changed or was moved since this snapshot; Blind A/B uses the frozen cached clip."
+        : "master.wav changed or was moved since this snapshot; no cached clip is available, so this bounce is ineligible for Blind A/B.";
+      pills.push(`<span class="badge stale" tabindex="0" data-tip="${esc(staleTip)}">Master updated</span>`);
+    }
+    if (s.cached_clip_error) {
+      pills.push(`<span class="badge warn clip-err" tabindex="0" data-tip="${esc(`Cached clip warning: ${s.cached_clip_error}`)}">Clip warn</span>`);
+    }
+    if (s.prev_diff_error) {
+      pills.push(`<span class="badge warn diff-err" tabindex="0" data-tip="${esc(`Auto-diff warning: ${s.prev_diff_error}`)}">Diff warn</span>`);
+    }
+    return pills.join(" ");
   }
 
   async function refreshSnapshots() {
     try {
       const resp = await fetch("/api/snapshots");
-      if (!resp.ok) return [];
+      if (!resp.ok) {
+        let errDetail = `Failed to load workspace snapshots (HTTP ${resp.status})`;
+        try {
+          const errJson = await resp.json();
+          if (errJson && errJson.detail) errDetail = errJson.detail;
+        } catch (_) {}
+        setFetchWorkspaceError(errDetail);
+        return [];
+      }
+      setFetchWorkspaceError(null);
       const list = await resp.json();
-      const eligible = list.filter((s) => s.ab_eligible).length;
+      lastSnapshotList = Array.isArray(list) ? list : [];
+      const eligible = lastSnapshotList.filter((s) => s.ab_eligible).length;
       updateAutoAbQueueUi(eligible);
-      if (!list.length) {
-        $("#diff-box").classList.add("hidden");
-        return list;
+      if (!lastSnapshotList.length) {
+        diffSelectionPinned = false;
+        $("#diff-old").innerHTML = "";
+        $("#diff-new").innerHTML = "";
+        $("#diff-run").disabled = true;
+        $("#diff-results").innerHTML = "";
+        $("#snap-list").innerHTML = "";
+        if (!sseWorkspaceError && !fetchWorkspaceError) $("#diff-box").classList.add("hidden");
+        return lastSnapshotList;
       }
       $("#diff-box").classList.remove("hidden");
-      const opts = list.map((s) => `<option value="${esc(s.id)}">${esc(s.label)} (${s.lufs != null ? s.lufs.toFixed(1) + " LUFS" : s.id})</option>`).join("");
+      const prevOldId = $("#diff-old").value;
+      const prevNewId = $("#diff-new").value;
+      const opts = lastSnapshotList.map((s, idx) => {
+        const lufsStr = s.lufs != null ? `${s.lufs.toFixed(1)} LUFS` : s.id;
+        return `<option value="${esc(s.id)}">#${idx + 1} · ${esc(s.label)} (${esc(lufsStr)})</option>`;
+      }).join("");
       $("#diff-old").innerHTML = opts;
       $("#diff-new").innerHTML = opts;
-      $("#diff-old").selectedIndex = Math.max(0, list.length - 2);
-      $("#diff-new").selectedIndex = list.length - 1;
-      $("#diff-run").disabled = list.length < 2;
+      const ids = new Set(lastSnapshotList.map((s) => s.id));
+      if (diffSelectionPinned && prevOldId && prevNewId && ids.has(prevOldId) && ids.has(prevNewId)) {
+        $("#diff-old").value = prevOldId;
+        $("#diff-new").value = prevNewId;
+      } else {
+        diffSelectionPinned = false;
+        $("#diff-old").selectedIndex = Math.max(0, lastSnapshotList.length - 2);
+        $("#diff-new").selectedIndex = lastSnapshotList.length - 1;
+      }
+      $("#diff-run").disabled = lastSnapshotList.length < 2;
 
-      const sRows = list.slice().reverse().map((s) => {
-        const srcTag = s.source && s.source !== "ui" ? ` ${badge("info", s.source)}` : "";
+      const latestSnap = lastSnapshotList[lastSnapshotList.length - 1];
+      const sRows = lastSnapshotList.slice().reverse().map((s) => {
+        const srcTag = s.source && s.source !== "ui" ? `<span class="badge info">${esc(s.source)}</span>` : "";
         let diffTag = "";
         if (s.diff_summary) {
           const ds = s.diff_summary;
-          if (ds.n_regressed > 0) diffTag = ` ${badge("regressed", `-${ds.n_regressed} reg`)}`;
-          else if (ds.n_improved > 0) diffTag = ` ${badge("improved", `+${ds.n_improved} imp`)}`;
+          if (ds.n_regressed > 0) diffTag = badge("regressed", `-${ds.n_regressed} reg`);
+          else if (ds.n_improved > 0) diffTag = badge("improved", `+${ds.n_improved} imp`);
         }
+        const statusPills = renderSnapshotStatusPills(s);
+        const canCompareLatest = lastSnapshotList.length >= 2 && latestSnap && s.id !== latestSnap.id;
+        const cmpBtn = canCompareLatest
+          ? `<button type="button" class="btn secondary sm btn-cmp-latest" data-id="${esc(s.id)}" data-tip="${esc(`Compare ${s.label} → ${latestSnap.label}`)}">vs Latest</button>`
+          : "";
         return `
-          <tr class="snap-row" data-snap-id="${esc(s.id)}" title="Click to load this saved report">
-            <td><strong>${esc(s.label)}</strong>${srcTag}${diffTag}</td>
-            <td class="num">${s.bpm ?? "-"}</td>
+          <tr class="snap-row" data-snap-id="${esc(s.id)}">
+            <td>
+              <div class="snap-name-wrap">
+                <strong data-tip="Click row to load this saved report">${esc(s.label)}</strong>
+                ${srcTag}${diffTag}${statusPills}
+              </div>
+            </td>
+            <td class="num">${esc(s.bpm ?? "-")}</td>
             <td class="num">${s.lufs != null ? s.lufs.toFixed(1) + " LUFS" : "-"}</td>
             <td class="num">${s.handoff_deg != null ? s.handoff_deg.toFixed(1) + "°" : "-"}</td>
             <td class="num">${s.peak_gr_db != null ? s.peak_gr_db.toFixed(2) + " dB" : "-"}</td>
-            <td class="num"><button type="button" class="btn danger-ghost btn-del-snap" data-id="${esc(s.id)}">Delete</button></td>
+            <td class="num"><span class="snap-actions">${cmpBtn}<button type="button" class="btn danger-ghost btn-del-snap" data-id="${esc(s.id)}">Delete</button></span></td>
           </tr>
         `;
       }).join("");
@@ -1629,44 +1834,81 @@
       `;
       document.querySelectorAll(".snap-row").forEach((tr) => {
         tr.addEventListener("click", async (ev) => {
-          if (ev.target.closest(".btn-del-snap")) return;
-          const r = await fetch(`/api/snapshots/${encodeURIComponent(tr.dataset.snapId)}`);
-          if (r.ok) {
+          if (ev.target.closest(".btn-del-snap, .btn-cmp-latest")) return;
+          try {
+            const r = await fetch(`/api/snapshots/${encodeURIComponent(tr.dataset.snapId)}`);
+            if (!r.ok) {
+              let errDetail = `Could not load snapshot (HTTP ${r.status})`;
+              try {
+                const ej = await r.json();
+                if (ej && ej.detail) errDetail = ej.detail;
+              } catch (_) {}
+              $("#audit-status").classList.add("err");
+              $("#audit-status").textContent = `Error: ${errDetail}`;
+              return;
+            }
             const snap = await r.json();
             const repWithMeta = { ...snap.report, snapshot_label: snap.label, prev_label: snap.prev_label, diff_vs_prev: snap.diff_vs_prev };
             renderAuditReport(repWithMeta, snap.diff_vs_prev || null);
-            if (snap.diff_vs_prev) renderDiffTable($("#diff-results"), snap.diff_vs_prev);
+            if (snap.diff_vs_prev) {
+              renderDiffTable($("#diff-results"), snap.diff_vs_prev, {
+                oldLabel: snap.prev_label || snap.prev_snapshot_id,
+                newLabel: snap.label,
+              });
+            } else if (snap.prev_diff_error) {
+              $("#diff-results").innerHTML = `
+                <div class="inline-alert warn" role="alert">
+                  <div class="inline-alert-body">${badge("warn", "AUTO-DIFF WARNING")}<span>${esc(snap.prev_diff_error)}</span></div>
+                </div>
+              `;
+            } else {
+              $("#diff-results").innerHTML = "";
+            }
+            $("#audit-status").classList.remove("err");
             $("#audit-status").textContent = `Viewing saved bounce "${snap.label}"`;
+          } catch (err) {
+            $("#audit-status").classList.add("err");
+            $("#audit-status").textContent = `Error loading snapshot: ${err.message}`;
           }
+        });
+      });
+      document.querySelectorAll(".btn-cmp-latest").forEach((b) => {
+        b.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          if (!latestSnap) return;
+          diffSelectionPinned = true;
+          $("#diff-old").value = b.dataset.id;
+          $("#diff-new").value = latestSnap.id;
+          await runSnapshotDiff(b.dataset.id, latestSnap.id);
         });
       });
       document.querySelectorAll(".btn-del-snap").forEach((b) => {
         b.addEventListener("click", async (ev) => {
           ev.stopPropagation();
-          await fetch(`/api/snapshots/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-          $("#diff-results").innerHTML = "";
-          await refreshSnapshots();
+          try {
+            const delResp = await fetch(`/api/snapshots/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+            if (!delResp.ok) {
+              $("#audit-status").classList.add("err");
+              $("#audit-status").textContent = `Error deleting snapshot (HTTP ${delResp.status})`;
+              return;
+            }
+            $("#diff-results").innerHTML = "";
+            await refreshSnapshots();
+          } catch (err) {
+            $("#audit-status").classList.add("err");
+            $("#audit-status").textContent = `Error deleting snapshot: ${err.message}`;
+          }
         });
       });
-      return list;
-    } catch (_) {
+      return lastSnapshotList;
+    } catch (err) {
+      setFetchWorkspaceError(`Failed to load workspace snapshots: ${err && err.message ? err.message : "connection error"}`);
       return [];
     }
   }
 
   $("#diff-run").addEventListener("click", async () => {
-    try {
-      const resp = await fetch("/api/diff", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ old_id: $("#diff-old").value, new_id: $("#diff-new").value }),
-      });
-      const d = await resp.json();
-      if (!resp.ok) throw new Error(d.detail || "Diff failed");
-      renderDiffTable($("#diff-results"), d);
-    } catch (err) {
-      $("#diff-results").innerHTML = `<p class="status-msg err">Diff error: ${esc(err.message)}</p>`;
-    }
+    await runSnapshotDiff($("#diff-old").value, $("#diff-new").value);
   });
 
   async function runAuditSubmit(e) {
@@ -1760,7 +2002,7 @@
     el.innerHTML = `
       <div class="live-toast-head">
         <span>${esc(title)}</span>
-        <button type="button" class="btn danger-ghost js-toast-close" title="Dismiss">×</button>
+        <button type="button" class="btn danger-ghost js-toast-close" data-tip="Dismiss" aria-label="Dismiss">×</button>
       </div>
       ${body ? `<div class="live-toast-body">${esc(body)}</div>` : ""}
       ${actions.length ? `<div class="live-toast-actions">${actions.map((a, i) => `<button type="button" class="btn ${a.primary ? "primary" : "secondary"} sm js-toast-act" data-idx="${i}">${esc(a.label)}</button>`).join("")}</div>` : ""}
@@ -1785,6 +2027,7 @@
 
   async function handleWorkspaceUpdate(evtData) {
     const latest = evtData.latest_snapshot || null;
+    setSseWorkspaceError(evtData.latest_error || null);
     updateAutoAbQueueUi(evtData.ab_eligible_count ?? 0);
     const list = await refreshSnapshots();
     const isBrandNew = Boolean(latest && !knownSnapIds.has(latest.id));
@@ -1804,11 +2047,18 @@
     // bounce names, prev_label, LUFS, or diff numbers in a toast, and never wipe active votes!
     if (blindActive) {
       if (autoOn && eligible >= 2 && !hasActiveUnrevealedAbWork()) {
-        await loadAutoAbQueue({ reason: "Auto-queued latest bounces" });
-        showLiveToast({
-          title: "Blind A/B Queue Updated",
-          body: "Fresh anonymous deck ready — press Space + keys 1–4 on headphones.",
-        });
+        const ok = await loadAutoAbQueue({ reason: "Auto-queued latest bounces" });
+        if (ok) {
+          showLiveToast({
+            title: "Blind A/B Queue Updated",
+            body: "Fresh anonymous deck ready — press Space + keys 1–4 on headphones.",
+          });
+        } else {
+          showLiveToast({
+            title: "Blind A/B Auto-Queue Failed",
+            body: "Could not refresh the anonymous deck (open Blind A/B Room for details; zero spoilers shown).",
+          });
+        }
       } else if (eligible >= 2) {
         showLiveToast({
           title: "New bounce ready in workspace",
@@ -1826,11 +2076,18 @@
     if (autoOn && eligible >= 2) {
       const onAbTab = $("#tab-ab").classList.contains("active");
       if (onAbTab) {
-        await loadAutoAbQueue({ reason: "Auto-queued latest bounces" });
-        showLiveToast({
-          title: "Blind A/B Queue Updated",
-          body: "Fresh anonymous deck ready — press Space + keys 1–4 on headphones.",
-        });
+        const ok = await loadAutoAbQueue({ reason: "Auto-queued latest bounces" });
+        if (ok) {
+          showLiveToast({
+            title: "Blind A/B Queue Updated",
+            body: "Fresh anonymous deck ready — press Space + keys 1–4 on headphones.",
+          });
+        } else {
+          showLiveToast({
+            title: "Blind A/B Auto-Queue Failed",
+            body: "Could not refresh the anonymous deck — check the Queue Error banner in Blind A/B Room.",
+          });
+        }
       } else {
         showLiveToast({
           title: "New bounce ready for Blind A/B",
@@ -1857,12 +2114,34 @@
         primary: false,
         onClick: async () => {
           switchTab("audit");
-          const r = await fetch(`/api/snapshots/${encodeURIComponent(latest.id)}`);
-          if (r.ok) {
-            const snap = await r.json();
-            renderAuditReport({ ...snap.report, snapshot_label: snap.label, prev_label: snap.prev_label, diff_vs_prev: snap.diff_vs_prev }, snap.diff_vs_prev || null);
-            if (snap.diff_vs_prev) renderDiffTable($("#diff-results"), snap.diff_vs_prev);
-            $("#audit-status").textContent = `Live bounce "${snap.label}" (${snap.source})`;
+          try {
+            const r = await fetch(`/api/snapshots/${encodeURIComponent(latest.id)}`);
+            if (r.ok) {
+              const snap = await r.json();
+              renderAuditReport({ ...snap.report, snapshot_label: snap.label, prev_label: snap.prev_label, diff_vs_prev: snap.diff_vs_prev }, snap.diff_vs_prev || null);
+              if (snap.diff_vs_prev) {
+                renderDiffTable($("#diff-results"), snap.diff_vs_prev, {
+                  oldLabel: snap.prev_label || snap.prev_snapshot_id,
+                  newLabel: snap.label,
+                });
+              } else if (snap.prev_diff_error) {
+                $("#diff-results").innerHTML = `
+                  <div class="inline-alert warn" role="alert">
+                    <div class="inline-alert-body">${badge("warn", "AUTO-DIFF WARNING")}<span>${esc(snap.prev_diff_error)}</span></div>
+                  </div>
+                `;
+              } else {
+                $("#diff-results").innerHTML = "";
+              }
+              $("#audit-status").classList.remove("err");
+              $("#audit-status").textContent = `Live bounce "${snap.label}" (${snap.source})`;
+            } else {
+              $("#audit-status").classList.add("err");
+              $("#audit-status").textContent = `Could not load live bounce (HTTP ${r.status})`;
+            }
+          } catch (err) {
+            $("#audit-status").classList.add("err");
+            $("#audit-status").textContent = `Error loading live bounce: ${err.message}`;
           }
         },
       },
@@ -1914,6 +2193,7 @@
       try {
         const d = JSON.parse(ev.data || "{}");
         if (d.latest_snapshot) knownSnapIds.add(d.latest_snapshot.id);
+        setSseWorkspaceError(d.latest_error || null);
         updateAutoAbQueueUi(d.ab_eligible_count ?? 0);
       } catch (_) {}
     });
