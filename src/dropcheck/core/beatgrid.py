@@ -20,6 +20,79 @@ _NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 _NOTE_RE = re.compile(r"^([A-Ga-g])([#bB]?)(-?\d+)$")
 _NOTE_HUMAN_RE = re.compile(r"^([A-Ga-g])([#b]?)(?:\s*(?:minor|major|min|maj|m))?$", re.IGNORECASE)
 
+# Shared harmonic / sub-harmonic disambiguation thresholds (power ratios, used by beatgrid & phase)
+SUBHARMONIC_POWER_RATIO: float = 0.15       # >= -8.2 dB H1/H2 power -> true fundamental, not an octave jump
+HARMONIC_GUARD_POWER_RATIO: float = 0.04    # >= -14.0 dB primary_f0/est power -> overtone lock, keep primary_f0
+
+
+def _wls_harmonic_fit(
+    y_w: np.ndarray,
+    tt: np.ndarray,
+    sw: np.ndarray,
+    f_hz: float,
+    n_harm: int = 3,
+    sr: int = DEFAULT_SR,
+) -> tuple[float, list[float]]:
+    """Joint Hann-weighted least-squares fit of DC + harmonics 1..n_harm of `f_hz` on `(L, M)` matrix `y_w`.
+
+    Returns `(explained_energy, [p_h1, p_h2, ...])` where `explained_energy = ||y_w||_F^2 - ||y_w - A C||_F^2`.
+    """
+    eff_harm = sum(1 for k in range(1, n_harm + 1) if k * f_hz < 0.45 * sr)
+    if eff_harm == 0:
+        return -float("inf"), [0.0] * n_harm
+    e1 = np.exp(1j * (2.0 * np.pi * f_hz) * tt)
+    a = np.empty((len(tt), 1 + 2 * eff_harm), dtype=np.float64)
+    a[:, 0] = sw
+    ek = e1
+    for k in range(eff_harm):
+        a[:, 1 + 2 * k] = ek.real * sw
+        a[:, 2 + 2 * k] = ek.imag * sw
+        if k + 1 < eff_harm:
+            ek = ek * e1
+    g_raw = a.T @ a
+    g = g_raw.copy()
+    reg = 1e-6 * float(np.mean(np.diag(g_raw)))
+    g[np.diag_indices_from(g)] += reg
+    rhs = a.T @ y_w
+    coef = np.linalg.solve(g, rhs)
+    explained = float(np.sum(coef * (2.0 * rhs - g_raw @ coef)))
+    harm_p = [float(np.sum(coef[1 + 2 * k] ** 2 + coef[2 + 2 * k] ** 2)) for k in range(eff_harm)]
+    if eff_harm < n_harm:
+        harm_p.extend([0.0] * (n_harm - eff_harm))
+    return explained, harm_p
+
+
+def subharmonic_power_ratio(
+    segments: list[np.ndarray],
+    f_sub: float,
+    f_dom: float,
+    sr: int = DEFAULT_SR,
+) -> float:
+    """Joint Hann-weighted LS power ratio `P(f_sub) / P(f_dom)` across settled segments.
+
+    Fits `[1, cos/sin(f_sub), cos/sin(f_dom)]` simultaneously so Hann main-lobe leakage from a pure
+    `f_dom` note cannot fake `f_sub` energy (even at 160–174 BPM for C1/C2 where `f_dom - f_sub < 2`
+    Hann bins), while a genuine `f_sub` + hot `f_dom` overtone retains its true power ratio.
+    """
+    p_sub = 0.0
+    p_dom = 0.0
+    for seg in segments:
+        if len(seg) < 64:
+            continue
+        w = hann(len(seg), sym=False)
+        sw = np.sqrt(w)
+        tt = np.arange(len(seg), dtype=np.float64) / float(sr)
+        p1 = 2.0 * np.pi * f_sub * tt
+        p2 = 2.0 * np.pi * f_dom * tt
+        basis = np.column_stack([np.ones_like(tt), np.cos(p1), np.sin(p1), np.cos(p2), np.sin(p2)])
+        a = basis * sw[:, None]
+        g = a.T @ a
+        g[np.diag_indices_from(g)] += 1e-6 * float(np.mean(np.diag(g)))
+        coef = np.linalg.solve(g, a.T @ (seg * sw))
+        p_sub += float(coef[1] ** 2 + coef[2] ** 2)
+        p_dom += float(coef[3] ** 2 + coef[4] ** 2)
+    return p_sub / max(p_dom, 1e-24)
+
 
 def bar_sample(bar_1based: int, bpm: float, sr: int = DEFAULT_SR) -> int:
     """Exact rounded sample index of the downbeat of a 1-based bar (zero cumulative drift)."""
@@ -123,17 +196,42 @@ def estimate_f0_hz(
     if len(idxs) < 3:
         return None
     sub_spec = spec[idxs]
+    sub_med = float(np.median(sub_spec) + 1e-12)
     rel_pk = int(np.argmax(sub_spec))
     pk = int(idxs[rel_pk])
     # Require clear tonal prominence over median floor in the sub band
-    if float(spec[pk]) < 2.5 * float(np.median(sub_spec) + 1e-12):
+    if float(spec[pk]) < 2.5 * sub_med:
         return None
+    # Sub-harmonic guard: if the winning peak is an octave/twelfth harmonic (2*f0 or 3*f0) of a
+    # genuinely tonal fundamental peak inside [lo_hz, hi_hz], prefer the fundamental (prevents
+    # H2-hot sawtooth basses from octave-jumping when upper-mids/harmonics are EQ'd).
+    f_pk = float(freqs[pk])
+    s_pk = float(spec[pk])
+    for div in (3, 2):
+        f_sub = f_pk / float(div)
+        if not (lo_hz <= f_sub <= hi_hz):
+            continue
+        semi = 2.0 ** (0.6 / 12.0)
+        sub_mask = (freqs[idxs] >= f_sub / semi) & (freqs[idxs] <= f_sub * semi)
+        cand = np.where(sub_mask)[0]
+        if len(cand) == 0:
+            continue
+        best_j = int(cand[int(np.argmax(spec[idxs[cand]]))])
+        sub_idx = int(idxs[best_j])
+        is_local_pk = (
+            0 < sub_idx < len(spec) - 1
+            and spec[sub_idx] >= spec[sub_idx - 1]
+            and spec[sub_idx] >= spec[sub_idx + 1]
+        )
+        if is_local_pk and float(spec[sub_idx]) >= math.sqrt(SUBHARMONIC_POWER_RATIO) * s_pk and float(spec[sub_idx]) >= 2.5 * sub_med:
+            pk = sub_idx
+            break
     if 0 < pk < len(spec) - 1:
         y0, y1, y2 = math.log(spec[pk - 1] + 1e-24), math.log(spec[pk] + 1e-24), math.log(spec[pk + 1] + 1e-24)
         denom = y0 - 2.0 * y1 + y2
-        delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
-        delta = max(-0.5, min(0.5, delta))
-        return float((pk + delta) * sr / n_fft)
+        if y1 >= y0 and y1 >= y2 and denom < -1e-12:
+            delta = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
+            return float((pk + delta) * sr / n_fft)
     return float(freqs[pk])
 
 
@@ -149,43 +247,46 @@ def estimate_rolling16_f0_hz(
 
     A multi-beat FFT of identical phase-reset 16th notes only has comb teeth at `k * f_16th`
     (e.g. `5 * 9.467 = 47.33 Hz` at 142 BPM, missing `G1 = 49.00 Hz`), and downward filter-envelope
-    sweeps add phase lag during the first half of each note. This estimator incoherently averages
-    Hann-windowed power spectra strictly inside the settled second half (`[0.50..0.94]`) of
-    individual N2 & N3 16th notes (zero phase-reset boundaries inside any FFT window) with light
-    H2/H3 harmonic reinforcement.
+    sweeps add phase lag during the first half of each note. This estimator extracts the settled
+    second half (`[0.50..0.94]`) of individual N2 & N3 16th notes (zero phase-reset boundaries inside
+    any window), gates out broadband noise via FFT prominence, then fits a joint 3-harmonic
+    Hann-weighted least-squares model (`_wls_harmonic_fit`) across all segments simultaneously with
+    post-selection upward/downward harmonic disambiguation (immune to Hann main-lobe H1/H2 pulling on
+    short windows and to H2 octave jumps when upper-mids are carved).
     """
     arr = to_mono(x_mono)
     n = len(arr)
-    if n < 512 or bpm <= 0.0 or float(np.sqrt(np.mean(arr * arr))) < 1e-5:
+    if n < 512 or bpm <= 0.0 or lo_hz <= 0.0 or hi_hz <= lo_hz or float(np.sqrt(np.mean(arr * arr))) < 1e-5:
         return None
     spb = 60.0 * sr / float(bpm)
     t16 = spb / 4.0
     n_beats = max(1, int((n - beat_offset) // spb))
-    n_fft = 65536
-    freqs = np.fft.rfftfreq(n_fft, 1.0 / float(sr))
-    acc_pwr = np.zeros(len(freqs), dtype=np.float64)
-    n_notes = 0
+    seg_len = int(round(0.44 * t16))
+    if seg_len < 256:
+        return None
+    segs: list[np.ndarray] = []
 
     for bi in range(n_beats):
         s0 = int(beat_offset) + int(round(bi * spb))
         for ni in (2, 3):  # N2 and N3 16th notes (cleanest, clear of kick tail)
             a = s0 + int(round((ni + 0.50) * t16))
-            c = s0 + int(round((ni + 0.94) * t16))
-            if a < 0 or c > n or (c - a) < 256:
+            c = a + seg_len
+            if a < 0 or c > n:
                 continue
-            seg = arr[a:c]
-            seg = seg - float(np.mean(seg))
+            seg = arr[a:c] - float(np.mean(arr[a:c]))
             if float(np.sqrt(np.mean(seg * seg))) < 1e-5:
                 continue
-            w = hann(len(seg), sym=False)
-            spec = np.abs(np.fft.rfft(seg * w, n=n_fft)) ** 2
-            acc_pwr += spec
-            n_notes += 1
+            segs.append(seg)
 
-    if n_notes == 0:
+    if not segs:
         return None
-    mask = (freqs >= lo_hz) & (freqs <= hi_hz)
-    idxs = np.where(mask)[0]
+
+    y_mat = np.column_stack(segs)
+    w = hann(seg_len, sym=False)
+    n_fft = 16384
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / float(sr))
+    acc_pwr = np.sum(np.abs(np.fft.rfft(y_mat * w[:, None], n=n_fft, axis=0)) ** 2, axis=1)
+    idxs = np.where((freqs >= lo_hz) & (freqs <= hi_hz))[0]
     if len(idxs) < 3:
         return None
     sub_pwr = acc_pwr[idxs]
@@ -194,27 +295,76 @@ def estimate_rolling16_f0_hz(
     if float(np.max(sub_pwr)) < 3.0 * (broad_med + 1e-24):
         return None
 
-    # Harmonic-reinforced score (rewards genuine H2/H3 only when fundamental power is strong)
-    max_bin = len(acc_pwr) - 1
-    h_score = np.empty(len(idxs), dtype=np.float64)
-    for j, idx in enumerate(idxs):
-        f = float(freqs[idx])
-        p1 = float(acc_pwr[idx])
-        p2 = float(acc_pwr[min(max_bin, int(round(2.0 * f * n_fft / float(sr))))])
-        p3 = float(acc_pwr[min(max_bin, int(round(3.0 * f * n_fft / float(sr))))])
-        h_score[j] = p1 + 0.50 * math.sqrt(p1 * p2) + 0.25 * math.sqrt(p1 * p3)
+    # Joint 3-harmonic Hann-weighted least-squares model fit across all settled N2/N3 segments at once.
+    # Argmax is intentionally unguarded so an H2-hot note above hi_hz / 2 (e.g. B1/C2/F2 with 2*f0 > 115 Hz)
+    # never slides off pitch to a detuned neighbor; harmonic disambiguation runs strictly post-selection.
+    sw = np.sqrt(w)
+    y_w = y_mat * sw[:, None]
+    tt = np.arange(seg_len, dtype=np.float64) / float(sr)
 
-    rel_pk = int(np.argmax(h_score))
-    pk = int(idxs[rel_pk])
-    if 0 < rel_pk < len(h_score) - 1:
-        y0 = math.log(h_score[rel_pk - 1] + 1e-24)
-        y1 = math.log(h_score[rel_pk] + 1e-24)
-        y2 = math.log(h_score[rel_pk + 1] + 1e-24)
-        denom = y0 - 2.0 * y1 + y2
-        delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
-        delta = max(-0.5, min(0.5, delta))
-        return float((pk + delta) * sr / n_fft)
-    return float(freqs[pk])
+    n_semi = int(math.ceil(12.0 * math.log2(hi_hz / lo_hz) * 2.0)) + 1
+    coarse = lo_hz * (2.0 ** (np.arange(n_semi) / 24.0))
+    coarse = coarse[coarse <= hi_hz]
+
+    best_f: float | None = None
+    best_fe = -float("inf")
+    for f_cand in coarse:
+        fe, _ = _wls_harmonic_fit(y_w, tt, sw, float(f_cand), n_harm=3, sr=sr)
+        if fe > best_fe:
+            best_fe = fe
+            best_f = float(f_cand)
+    if best_f is None:
+        return None
+
+    def _refine_around(f_center: float) -> tuple[float, float, list[float]]:
+        fine = f_center * (2.0 ** (np.linspace(-0.6, 0.6, 25) / 12.0))
+        fine = fine[(fine >= lo_hz) & (fine <= hi_hz)]
+        best_fe_loc = -float("inf")
+        best_f_loc = f_center
+        best_hp_loc = [0.0, 0.0, 0.0]
+        for f_cand in fine:
+            fe, hp = _wls_harmonic_fit(y_w, tt, sw, float(f_cand), n_harm=3, sr=sr)
+            if fe > best_fe_loc:
+                best_fe_loc = fe
+                best_f_loc = float(f_cand)
+                best_hp_loc = hp
+        return best_f_loc, best_fe_loc, best_hp_loc
+
+    best_f2, _, best_hp2 = _refine_around(best_f)
+
+    # Post-selection harmonic disambiguation (mutually exclusive):
+    # 1. If H1 is weak relative to H2/H3 (< SUBHARMONIC_POWER_RATIO), climb up to the dominant overtone
+    #    (2*f or 3*f) when it lies inside [lo_hz, hi_hz]; otherwise keep best_f2 (never detune off pitch).
+    # 2. If H1 is healthy, check sub-harmonics f/2 and f/3 (catches H3-carved / H4-hot basses where a
+    #    3-harmonic fit at 2*f0 beats f0) and snap down to the highest-explained-energy true fundamental.
+    if best_hp2[0] < SUBHARMONIC_POWER_RATIO * max(best_hp2[1], best_hp2[2]):
+        mult_order = (2, 3) if best_hp2[1] >= best_hp2[2] else (3, 2)
+        for mult in mult_order:
+            if best_hp2[0] >= SUBHARMONIC_POWER_RATIO * best_hp2[mult - 1]:
+                continue
+            f_up = best_f2 * float(mult)
+            if lo_hz <= f_up <= hi_hz:
+                up_f, _, _ = _refine_around(f_up)
+                return up_f
+        return best_f2
+
+    best_sub_f: float | None = None
+    best_sub_fe = -float("inf")
+    for div in (2, 3):
+        f_sub = best_f2 / float(div)
+        if not (lo_hz <= f_sub <= hi_hz):
+            continue
+        sub_f, sub_fe, sub_hp = _refine_around(f_sub)
+        if sub_hp[0] < SUBHARMONIC_POWER_RATIO * max(sub_hp[1], sub_hp[2]):
+            continue
+        if subharmonic_power_ratio(segs, sub_f, best_f2, sr=sr) < SUBHARMONIC_POWER_RATIO:
+            continue
+        if sub_fe > best_sub_fe:
+            best_sub_fe = sub_fe
+            best_sub_f = sub_f
+    if best_sub_f is not None:
+        return best_sub_f
+    return best_f2
 
 
 def detect_kick_beat_offset(x_lr: np.ndarray, bpm: float, sr: int = DEFAULT_SR) -> int:

@@ -179,6 +179,12 @@ class StemStats:
     lowmid_sm_db: float | None
     mid_re_kb_db: float | None
     high_re_kb_db: float | None
+    lowmid_corr: float | None = None
+    lowmid_mono_loss_db: float | None = None
+    fullband_sm_db: float | None = None
+    fullband_corr: float | None = None
+    fullband_mono_loss_db: float | None = None
+    lowmid_re_stem_db: float | None = None  # 150-350 Hz band RMS relative to whole-stem RMS (energy gate)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -314,6 +320,9 @@ def analyze_stems(
             return round(20.0 * math.log10(max(r, 1e-12) / max(kb_low_rms, 1e-12)), 2)
 
         lm_ms = ms_band_stats(x, 150.0, 350.0, sr=sr)
+        # Full-band (20 Hz-16 kHz) M/S + L/R correlation: catches polarity-flipped / anti-phase stems that
+        # collapse in mono. Returns None values for digital silence (no phantom numbers).
+        fb_ms = ms_band_stats(x, 20.0, 16000.0, sr=sr)
         st = StemStats(
             name=k,
             role=role,
@@ -325,6 +334,16 @@ def analyze_stems(
             lowmid_sm_db=lm_ms["sm_db"],
             mid_re_kb_db=_rel(400.0, 2500.0),
             high_re_kb_db=_rel(2500.0, 16000.0),
+            lowmid_corr=lm_ms["corr"],
+            lowmid_mono_loss_db=lm_ms["mono_loss_db"],
+            fullband_sm_db=fb_ms["sm_db"],
+            fullband_corr=fb_ms["corr"],
+            fullband_mono_loss_db=fb_ms["mono_loss_db"],
+            lowmid_re_stem_db=(
+                round(20.0 * math.log10(max(parseval_band_rms(x, 150.0, 350.0, sr=sr), 1e-12) / rms), 2)
+                if pk > 1e-12
+                else None  # digital silence: no phantom 0 dB
+            ),
         )
         per_stem.append(st.to_dict())
 

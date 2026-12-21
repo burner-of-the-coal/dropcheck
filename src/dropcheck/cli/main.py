@@ -9,6 +9,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -16,6 +17,7 @@ from dropcheck import __version__
 from dropcheck.core.beatgrid import tempo_grid_ms
 from dropcheck.core.blind_ab import create_blind_session, reveal_blind_session
 from dropcheck.core.diff import diff_audits
+from dropcheck.core.doctor import DEFAULT_PORT as DOCTOR_DEFAULT_PORT, exit_code as doctor_exit_code, run_doctor
 from dropcheck.core.master_qc import check_release_readiness
 from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit
 from dropcheck.core.watcher import watch_folder
@@ -41,7 +43,7 @@ def _emit_json(data: dict, json_out: Path | None) -> None:
     else:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(txt)
-        console.print(f"[dim]Wrote JSON report to {json_out}[/dim]")
+        console.print(f"[dim]Wrote JSON report to {escape(str(json_out))}[/dim]")
 
 
 def _render_prescriptions(prescriptions: list[dict]) -> None:
@@ -99,6 +101,26 @@ def _render_diff_table(res: dict, title: str | None = None) -> None:
             f"[{c}]{row['status']}[/{c}]",
         )
     console.print(tbl)
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"dropcheck {__version__}")
+        raise typer.Exit(0)
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show dropcheck version and exit.",
+    ),
+) -> None:
+    """Truth-tested acoustic forensics, blind A/B studio, and release QC for electronic music producers."""
 
 
 @app.command()
@@ -563,6 +585,49 @@ def ui(
     )
     server = _GracefulStudioServer(config)
     server.run()
+
+
+@app.command()
+def doctor(
+    workspace: Optional[Path] = typer.Option(
+        None, "--workspace", help="Studio workspace dir to check (default: ~/.dropcheck/studio_workspace)"
+    ),
+    port: int = typer.Option(DOCTOR_DEFAULT_PORT, "--port", help="Studio port to check on 127.0.0.1"),
+    strict: bool = typer.Option(
+        False,
+        "--strict",
+        help="Exit 1 on warnings as well as failures (on Windows the workspace check is never better than WARN, so --strict always exits 1 on Windows)",
+    ),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write JSON report to path (or '-' for stdout)"),
+) -> None:
+    """Fast read-only check of Python, ffmpeg, audio encoders, workspace health, and the Studio port. Exit 0 = ok, 1 = problems."""
+    report = run_doctor(workspace=workspace, port=port)
+    if str(json_out) != "-":
+        color = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "SKIP": "dim"}
+        tbl = Table(title="dropcheck doctor", show_lines=True, expand=True)
+        tbl.add_column("Check", no_wrap=True)
+        tbl.add_column("Status", no_wrap=True)
+        tbl.add_column("Detail", ratio=3)
+        tbl.add_column("Fix", ratio=3)
+        for c in report["checks"]:
+            col = color[c["status"]]
+            tbl.add_row(
+                escape(c["name"]),
+                f"[bold {col}]{c['status']}[/bold {col}]",
+                escape(c["detail"]),
+                escape(c["hint"] or ""),
+            )
+        console.print(tbl)
+        col = color[report["status"]]
+        console.print(
+            f"[bold {col}]{report['status']}[/bold {col}]  "
+            f"{report['n_pass']} passed, {report['n_warn']} warning(s), {report['n_fail']} failure(s), "
+            f"{report['n_skip']} skipped"
+        )
+    _emit_json(report, json_out)
+    code = doctor_exit_code(report, strict=strict)
+    if code:
+        raise typer.Exit(code=code)
 
 
 @app.command()

@@ -8,11 +8,31 @@ import math
 import numpy as np
 from typer.testing import CliRunner
 
+from dropcheck import __version__
 from dropcheck.cli.main import app
 from dropcheck.core.io import write_pcm24_wav
 
 SR = 48000
 runner = CliRunner()
+
+
+def test_cli_version_flags_and_help():
+    for flag in ("--version", "-V", "version"):
+        r = runner.invoke(app, [flag])
+        assert r.exit_code == 0, (flag, r.output)
+        assert f"dropcheck {__version__}" in r.stdout
+
+    r_help = runner.invoke(app, ["--help"])
+    assert r_help.exit_code == 0
+    assert "--version" in r_help.stdout and "-V" in r_help.stdout
+
+    r_noargs = runner.invoke(app, [])
+    assert r_noargs.exit_code == 2
+    assert "Usage:" in r_noargs.output
+
+    r_grid = runner.invoke(app, ["grid", "142.0"])
+    assert r_grid.exit_code == 0
+    assert "422.535 ms" in r_grid.stdout
 
 
 def test_cli_end_to_end(tmp_path):

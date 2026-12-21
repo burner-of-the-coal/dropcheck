@@ -14,16 +14,21 @@ from scipy.signal import butter, sosfiltfilt
 from scipy.signal.windows import hann
 
 from dropcheck.core.beatgrid import (
+    HARMONIC_GUARD_POWER_RATIO,
     detect_kick_beat_offset,
     estimate_f0_hz,
     estimate_rolling16_f0_hz,
     hz_to_note,
+    subharmonic_power_ratio,
 )
 from dropcheck.core.io import DEFAULT_SR, ensure_stereo, to_mono
 
 _SILENCE_RMS = 1e-12
 _PWR_FLOOR = 1e-24
 _PHASE_MIN_AMP = 1e-12
+_PHASE_WINDOW_GATE_DB = -40.0  # in-window RMS must be within 40 dB of the signal's own local peak to carry a phase
+_PHASE_REF_LOOKBACK_S = 0.150  # local-peak reference reaches this far before the window (covers the kick attack)
+_PHASE_MIN_TONALITY = 0.10  # |single-bin DFT| / window RMS: pure tone = 0.707, white noise ~0.02-0.03 (>= 3.5 sigma apart)
 
 BASS_STYLE_HANDOFF: dict[str, float] = {
     "rolling_16th": 0.25,   # Psytrance / Hard Techno 16th-note rolling bass (K-B-B-B)
@@ -138,11 +143,31 @@ def handoff_phase_deg(
     boundary: int,
     f0_hz: float,
     win_periods: float = 3.0,
+    ref_lookback_samples: int | None = None,
 ) -> float | None:
-    """Signed phase difference (bass minus kick) at `f0_hz` around sample `boundary`, in (-180, 180] deg.
+    """Signed phase difference (bass minus kick) at `f0_hz` starting at sample `boundary`, in (-180, 180] deg.
 
-    Uses a Hann-windowed single-frequency DFT centered on `boundary` spanning `win_periods` of `f0_hz`.
-    Immune to earlier kick pitch chirp when `boundary` sits at kick-tail -> bass handoff (~1/16th beat).
+    Uses a Hann-windowed single-frequency DFT over the one-sided span `[boundary, boundary + win_periods / f0_hz)`
+    -- the region where the bass note and kick tail genuinely overlap. A window *centered* on `boundary` is
+    avoided on purpose: the bass is silent in its first half, so kick and bass would be weighted with different
+    time centroids and the measured angle would drift by ~4-5 deg per Hz of `f0_hz` estimation error (and
+    by ~2.5 deg of constant bias), making the result depend on onset-alignment jitter (e.g. leading
+    silence/preroll changing the f0 estimate). With identical one-sided weights on both signals, any
+    kernel-frequency error cancels in the kick/bass phase difference to first order.
+
+    Never fabricates an angle: returns `None` (no measurement) when
+      * the full window is not available in the arrays (truncated tail);
+      * either signal is too quiet inside the window relative to its own LOCAL peak (taken over
+        `[boundary - lookback, window end)`, never the whole file, where `lookback` is
+        `ref_lookback_samples` if given else `_PHASE_REF_LOOKBACK_S = 150 ms`; callers like
+        `analyze_kb_phase` pass `max(150 ms, q + 20 ms)` so slower BPMs / `offbeat_8th` cover the kick
+        attack): window RMS more than `_PHASE_WINDOW_GATE_DB` below it, e.g. a tight/gated kick already
+        decayed to its floor, or a bass that is not playing;
+      * either signal has no real narrow-band content at `f0_hz`: the single-frequency DFT magnitude must be at
+        least `_PHASE_MIN_TONALITY` of the window RMS (broadband noise / reverb tails give ~0.03 and would
+        otherwise yield a random angle).
+    Raises `ValueError` for invalid arguments, including a negative `boundary`. Cost is O(window), independent
+    of file length.
     """
     ka = np.asarray(k, dtype=np.float64)
     ba = np.asarray(b, dtype=np.float64)
@@ -150,15 +175,25 @@ def handoff_phase_deg(
         raise ValueError(f"Expected equal-length 1D arrays, got {ka.shape} and {ba.shape}")
     if f0_hz <= 0.0 or sr <= 0.0 or win_periods <= 0.0:
         raise ValueError(f"f0_hz, sr, win_periods must be positive: {f0_hz}, {sr}, {win_periods}")
+    if int(boundary) < 0:
+        raise ValueError(f"boundary must be >= 0, got {boundary}")
+    if ref_lookback_samples is not None and int(ref_lookback_samples) < 0:
+        raise ValueError(f"ref_lookback_samples must be >= 0, got {ref_lookback_samples}")
     win_n = max(4, int(round(win_periods * sr / float(f0_hz))))
-    half = win_n // 2
-    i0 = max(0, int(boundary) - half)
-    i1 = min(ka.shape[0], i0 + win_n)
-    if i1 - i0 < 4:
-        raise ValueError(f"Handoff window around {boundary} is too short ({i1 - i0})")
+    i0 = int(boundary)
+    i1 = i0 + win_n
+    if i1 > ka.shape[0]:
+        return None  # full overlap window not available (truncated tail): no angle rather than a fake one
     kw = ka[i0:i1]
     bw = ba[i0:i1]
-    w = hann(i1 - i0, sym=False)
+    lookback = int(round(_PHASE_REF_LOOKBACK_S * sr)) if ref_lookback_samples is None else int(ref_lookback_samples)
+    ref_lo = max(0, i0 - lookback)
+    gate = 10.0 ** (_PHASE_WINDOW_GATE_DB / 20.0)
+    for sig, win in ((ka, kw), (ba, bw)):
+        local_pk = float(np.max(np.abs(sig[ref_lo:i1])))
+        if local_pk <= _PHASE_MIN_AMP or math.sqrt(float(np.mean(win * win))) < gate * local_pk:
+            return None
+    w = hann(win_n, sym=False)
     t = (np.arange(i0, i1, dtype=np.float64) - float(boundary)) / float(sr)
     kern = w * np.exp(-2j * np.pi * float(f0_hz) * t)
     w_sum = float(np.sum(w))
@@ -166,6 +201,9 @@ def handoff_phase_deg(
     zb = np.sum(bw * kern) / w_sum
     if abs(zk) <= _PHASE_MIN_AMP or abs(zb) <= _PHASE_MIN_AMP:
         return None
+    for z, win in ((zk, kw), (zb, bw)):
+        if abs(z) < _PHASE_MIN_TONALITY * math.sqrt(float(np.mean(win * win))):
+            return None  # no real f0 line in this window (noise / reverb tail): not a phase measurement
     deg = math.degrees(math.atan2((zb * np.conj(zk)).imag, (zb * np.conj(zk)).real))
     return 180.0 if deg <= -180.0 + 1e-9 else float(deg)
 
@@ -216,15 +254,18 @@ def analyze_kb_phase(
     b_st = ensure_stereo(b_lr)
     n = min(len(k_st), len(b_st))
     k_st, b_st = k_st[:n], b_st[:n]
-    km = to_mono(k_st)
-    bm = to_mono(b_st)
+    km = np.ascontiguousarray(to_mono(k_st), dtype=np.float64)
+    bm = np.ascontiguousarray(to_mono(b_st), dtype=np.float64)
     kb_st = k_st + b_st
     sub_st = stereo_sub(kb_st, sr=sr)
 
     # Anchor kick onset strictly on solo kick stem (immune to louder basslines or limiter latency)
     k0 = detect_kick_beat_offset(k_st, bpm=bpm, sr=sr)
+    if k0 < 0:
+        raise ValueError(f"detect_kick_beat_offset returned a negative offset: {k0}")
     spb = 60.0 * sr / float(bpm)
     q = int(round(spb * float(eff_frac)))
+    ref_lookback = max(int(round(_PHASE_REF_LOOKBACK_S * sr)), q + int(round(0.020 * sr)))
 
     key_detected = f0_hz is None
     if f0_hz is not None:
@@ -261,24 +302,45 @@ def analyze_kb_phase(
             continue
         e_sum = float(np.sum((k_raw + b_raw) ** 2))
         c_db = 10.0 * math.log10(max(e_sum, _PWR_FLOOR) / (ek + eb))
-        cancels.append(c_db)
 
         beat_f0 = primary_f0
         if track_per_beat_f0:
             b_next = min(n, beat_start + int(round(spb)))
+            b_mid = beat_start + int(round(0.45 * spb))
             if style_name == "rolling_16th":
                 est = estimate_rolling16_f0_hz(bm[beat_start:b_next], bpm=bpm, beat_offset=0, sr=sr)
             else:
                 # Inspect the bass-only second half of this beat to detect pitch shifts cleanly
-                b_mid = beat_start + int(round(0.45 * spb))
                 est = estimate_f0_hz(bm[b_mid:b_next], sr=sr)
             if est is not None:
                 semis = abs(12.0 * math.log2(est / primary_f0))
                 if semis > 0.40:
-                    beat_f0 = est
+                    # Defense-in-depth harmonic guard: if `est` sits near 2x or 3x `primary_f0` while the
+                    # beat's settled bass tail still carries real `primary_f0` energy, `est` is an overtone
+                    # (e.g. hot H2 after upper-mid EQ carving), NOT a bass note jump -> keep `primary_f0`.
+                    is_harmonic_lock = False
+                    if any(abs(12.0 * math.log2(est / (m * primary_f0))) <= 0.80 for m in (2.0, 3.0)):
+                        if style_name == "rolling_16th":
+                            t16 = spb / 4.0
+                            slices = [
+                                bm[
+                                    beat_start + int(round((ni + 0.50) * t16)):
+                                    min(n, beat_start + int(round((ni + 0.94) * t16)))
+                                ]
+                                for ni in (2, 3)
+                            ]
+                        else:
+                            slices = [bm[b_mid:b_next]]
+                        if subharmonic_power_ratio(slices, primary_f0, est, sr=sr) >= HARMONIC_GUARD_POWER_RATIO:
+                            is_harmonic_lock = True
+                    if not is_harmonic_lock:
+                        beat_f0 = est
 
-        deg = handoff_phase_deg(km, bm, sr, boundary, beat_f0, win_periods=win_periods)
+        deg = handoff_phase_deg(
+            km, bm, sr, boundary, beat_f0, win_periods=win_periods, ref_lookback_samples=ref_lookback
+        )
         if deg is not None:
+            cancels.append(c_db)  # cancellation population == beats that also yielded a valid phase
             phases.append(float(deg))
             note_key = hz_to_note(beat_f0)
             per_note_angles.setdefault(note_key, []).append(float(deg))

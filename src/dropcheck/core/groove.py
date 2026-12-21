@@ -183,11 +183,19 @@ def compare_to_references(target: dict, refs: dict[str, dict]) -> dict:
     ref_list = list(refs.values())
     spec_med: dict[str, float] = {}
     spec_diff: dict[str, float] = {}
+    spec_min: dict[str, float] = {}
+    spec_max: dict[str, float] = {}
+    spec_tgt: dict[str, float] = {}
+    spec_n: dict[str, int] = {}
     for band in target.get("spec_16band", {}):
         vals = [r["spec_16band"][band] for r in ref_list if band in r.get("spec_16band", {})]
         if vals:
             m = float(np.median(vals))
             spec_med[band] = round(m, 2)
+            spec_min[band] = round(float(np.min(vals)), 2)
+            spec_max[band] = round(float(np.max(vals)), 2)
+            spec_tgt[band] = round(float(target["spec_16band"][band]), 2)
+            spec_n[band] = len(vals)
             spec_diff[band] = round(float(target["spec_16band"][band]) - m, 2)
 
     def _med_diff(key: str) -> dict[str, float] | None:
@@ -201,6 +209,7 @@ def compare_to_references(target: dict, refs: dict[str, dict]) -> dict:
             "ref_median": round(m, 2),
             "ref_min": round(float(np.min(vals)), 2),
             "ref_max": round(float(np.max(vals)), 2),
+            "n_refs": len(vals),
             "delta": round(float(tv) - m, 2),
         }
 
@@ -213,6 +222,10 @@ def compare_to_references(target: dict, refs: dict[str, dict]) -> dict:
         "ref_names": sorted(refs.keys()),
         "spec_rms_err_db": spec_rms_err,
         "spec_16band_ref_median": spec_med,
+        "spec_16band_ref_min": spec_min,
+        "spec_16band_ref_max": spec_max,
+        "spec_16band_target": spec_tgt,
+        "spec_16band_n_refs": spec_n,
         "spec_16band_diff_db": spec_diff,
         "k0_over_b23_db": _med_diff("k0_over_b23_db"),
         "k_full_mid_db": _med_diff("k_full_mid_db"),

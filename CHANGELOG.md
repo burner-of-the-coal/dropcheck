@@ -2,6 +2,21 @@
 
 All notable changes to `dropcheck` are documented in this file.
 
+## [0.5.2] - 2026-12-21
+
+### Fixed
+- **Rolling-16th bass octave-jump bug (`4.56° → 64.71°` on upper-mid carving)**: Replaced leaked FFT peak-picking in `estimate_rolling16_f0_hz` with joint 3-harmonic Hann-weighted least squares (`_wls_harmonic_fit`) + mutually-exclusive post-selection harmonic disambiguation, plus a shared WLS harmonic guard in `analyze_kb_phase`. Eliminates false `f0 → 2*f0` jumps on H2-hot / H3-carved rolling basslines across `C1–G1` while preserving genuine `C1 → C2` octave jumps at `160–174 BPM` and on-pitch `B1/C2/F2` notes.
+- **Kick+Bass handoff phase windowing & energy gating**: Switched `handoff_phase_deg` to a one-sided `[boundary, boundary + win_periods/f0)` window to eliminate centered-window centroid bias and `f0`-estimate drift; removed silent clamping/truncation fallbacks; added an `O(window)` `q`-derived local-peak and narrowband `f0` energy gate; aligned `cancels` with valid analyzed beats; and added an explicit `INFO` item on `NO_OVERLAP` so placeholder `0.0° / 0.0 dB` values are never mistaken for measured passes.
+- **Constructive phase prescription consistency**: Phase prescriptions no longer claim kick and bass *"push against each other and lose punch"* when measured `handoff_cancel_80ms_db > 0.0 dB`, unifying the `0.0 dB` boundary and downgrading constructive-sum offsets from `CRITICAL` to `WARN`.
+- **`--refs` spectral severity balance**: Presence (`1.8–6 kHz`), air (`6–14 kHz`), and `hi_minus_low` now trigger `WARN` (with `n_refs >= 3`) when outside the user's supplied `[ref_min, ref_max]` envelope and `> 6 dB` from the reference median, including a concrete `6–14 kHz` action and explicit `INFO` when envelope metadata is missing.
+- **Anti-phase / mono-collapsing stem detection**: Added level-aware full-band and `150–350 Hz` stereo correlation, mono-sum loss, and relative band-energy metrics; music stems with real mono-sum loss `< -4 dB` (covering all `Side/Mid > +6 dB` and unequal-level anti-phase stems without false-warning hard-panned bleed or high-passed low-mid residue) now trigger `stem_phase` `WARN` with clean `> +60 dB / < -60 dB (full mono cancellation)` formatting on polarity flips, and `lowmid_width` `INFO` is now energy-gated.
+- **CLI `--version` / `-V` flag**: Added eager `--version` / `-V` callback on the root `dropcheck` command (prints `dropcheck <version>`, exit `0`) while preserving `dropcheck --help`, bare `dropcheck` (exit `2`), and all subcommands.
+
+### Added
+- **`dropcheck doctor`**: Fast (~1s), strictly read-only environment and workspace health check covering Python `>= 3.11`, `ffmpeg`, `STREAMING_CODECS` encoders (`aac`, `libvorbis`, `libopus` with `SKIP` and experimental `X`-flag reporting), non-mutating workspace/state validation (matching `WorkspaceStore` quarantine rules, honest `WARN` on Windows), and loopback `127.0.0.1:<port>` probing that detects an already-running `dropcheck Studio` via stateless `/openapi.json`. Supports `--json PATH|-`, `--strict`, `--workspace`, and `--port`.
+- **5-DAW Bounce Recipes (`docs/daw-workflows.md`)**: Concise export/watch workflows for Ableton Live, Reaper, Logic Pro, FL Studio, and Bitwig Studio.
+- **Repo contributor & review guidelines (`AGENTS.md`)** and 145 new planted-fault DSP and CLI tests (201 total).
+
 ## [0.5.1] - 2026-12-21
 
 ### Fixed
