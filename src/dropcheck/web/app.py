@@ -31,7 +31,7 @@ from dropcheck.core.diff import diff_audits
 from dropcheck.core.io import DEFAULT_SR, write_pcm24_wav
 from dropcheck.core.master_qc import check_release_readiness
 from dropcheck.core.pipeline import AUDIO_EXTS, run_kb_check, run_mix_audit, run_quick_master_check
-from dropcheck.core.workspace import WorkspaceStore, sanitize_json, snapshot_summary
+from dropcheck.core.workspace import WorkspaceStore, is_master_stale, sanitize_json
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _MAX_PREVIEW_SESSIONS = 6
@@ -336,18 +336,19 @@ def create_app(
     app.add_middleware(_LocalhostOriginGuardMiddleware, allowed_hosts=allowed_host_set)
 
     def _workspace_event_payload(event_name: str, rev: tuple[int, int]) -> dict:
-        snaps = workspace.list_snapshots()
-        summaries = [snapshot_summary(e) for e in snaps]
+        summaries, latest_diff, latest_error = workspace.sse_state()
         ab_eligible_count = sum(1 for s in summaries if s["ab_eligible"])
-        latest_entry = snaps[-1] if snaps else None
-        return _sanitize_json({
+        payload: dict[str, Any] = {
             "event": event_name,
             "revision": f"{rev[0]}:{rev[1]}",
             "snapshots_count": len(summaries),
             "ab_eligible_count": ab_eligible_count,
             "latest_snapshot": summaries[-1] if summaries else None,
-            "latest_diff": latest_entry.get("diff_vs_prev") if latest_entry else None,
-        })
+            "latest_diff": latest_diff,
+        }
+        if latest_error is not None:
+            payload["latest_error"] = latest_error
+        return _sanitize_json(payload)
 
     def _start_job(
         fn: Callable[[Callable[[int, str], None], Callable[[dict], None]], dict],
@@ -885,7 +886,7 @@ def create_app(
                 "prev_snapshot_id": entry.get("prev_snapshot_id"),
                 "prev_label": entry.get("prev_label"),
                 "diff_vs_prev": entry.get("diff_vs_prev"),
-                "summary": snapshot_summary(entry),
+                "summary": workspace.summarize(entry),
                 "report": entry["report"],
             }
 
@@ -1092,10 +1093,83 @@ def create_app(
         sid = f"ab_{uuid.uuid4().hex[:8]}"
         sess_dir = temp_root / sid
         tracks: list[tuple[str, Path, float | None]] = []
+        used_paths: set[Path] = set()
         for s in selected:
             rep = s.get("report") or {}
-            snap_bpm = rep.get("bpm") if rep.get("bpm_confident", True) else None
-            tracks.append((str(s["label"]), Path(s["master_path"]), float(snap_bpm) if snap_bpm else None))
+            ab_path, ab_source = workspace.resolve_ab_audio(s)
+            if ab_path is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Snapshot '{s.get('label', s.get('id'))}' has no readable cached clip or master audio file on disk.",
+                )
+            if rep.get("bpm_confident") is False:
+                snap_bpm = None
+            else:
+                snap_bpm = rep.get("bpm") or s.get("cached_clip_bpm")
+
+            cached_bars = s.get("cached_clip_bars")
+            cached_dur_s = s.get("cached_clip_dur_s")
+            bars_exceeded = (
+                isinstance(cached_bars, (int, float))
+                and not isinstance(cached_bars, bool)
+                and payload.clip_bars > float(cached_bars)
+            )
+            dur_exceeded = False
+            if isinstance(cached_dur_s, (int, float)) and not isinstance(cached_dur_s, bool) and cached_dur_s > 0:
+                ref_bpm = (
+                    float(snap_bpm)
+                    if (isinstance(snap_bpm, (int, float)) and not isinstance(snap_bpm, bool) and snap_bpm > 0)
+                    else (132.0 if s.get("cached_clip_bpm_source") == "default_132" else None)
+                )
+                if ref_bpm is not None:
+                    needed_s = payload.clip_bars * 4.0 * 60.0 / ref_bpm
+                    if needed_s > float(cached_dur_s) + 0.15:
+                        dur_exceeded = True
+
+            if ab_source == "cached_clip" and not s.get("cached_clip_full_source", False) and (bars_exceeded or dur_exceeded):
+                # Requested more bars/duration than the truncated cached clip holds: use unmodified live master only if non-stale & unique
+                raw_master = s.get("master_path")
+                live_master: Path | None = None
+                if raw_master and isinstance(raw_master, str):
+                    try:
+                        cand = Path(raw_master).expanduser()
+                        if cand.is_file():
+                            live_master = cand.resolve()
+                    except (OSError, ValueError, RuntimeError):
+                        live_master = None
+                other_masters: set[Path] = set()
+                for other in selected:
+                    if other["id"] == s["id"] or not other.get("master_path"):
+                        continue
+                    try:
+                        other_masters.add(Path(other["master_path"]).expanduser().resolve())
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+                if (
+                    live_master is not None
+                    and not is_master_stale(s)
+                    and live_master not in used_paths
+                    and live_master not in other_masters
+                ):
+                    ab_path = live_master
+                else:
+                    lim_desc = f"{cached_bars:g} bars" if isinstance(cached_bars, (int, float)) else "cached window"
+                    if isinstance(cached_dur_s, (int, float)):
+                        lim_desc = f"{lim_desc} / {cached_dur_s:.1f}s"
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Requested clip_bars={payload.clip_bars} exceeds cached clip length ({lim_desc}) "
+                            f"for snapshot '{s.get('label', s.get('id'))}' whose original master is stale or unavailable."
+                        ),
+                    )
+            if ab_path in used_paths:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Selected snapshots resolve to duplicate audio files on disk; choose distinct bounces.",
+                )
+            used_paths.add(ab_path)
+            tracks.append((str(s["label"]), ab_path, float(snap_bpm) if snap_bpm else None))
 
         def _work(
             progress_cb: Optional[Callable[[int, str], None]] = None,

@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener
 
 from dropcheck.core.pipeline import AUDIO_EXTS, run_mix_audit
-from dropcheck.core.workspace import WorkspaceStore, snapshot_summary
+from dropcheck.core.workspace import WorkspaceStore
 
 IGNORED_SUFFIXES = frozenset({
     ".tmp", ".part", ".crdownload", ".asd", ".reapeaks", ".pk", ".peak", ".ovw", ".bak",
@@ -397,7 +397,7 @@ def ingest_bounce_target(
         "prev_snapshot_id": entry.get("prev_snapshot_id"),
         "prev_label": entry.get("prev_label"),
         "diff_vs_prev": entry.get("diff_vs_prev"),
-        "summary": snapshot_summary(entry),
+        "summary": store.summarize(entry),
         "report": entry["report"],
     }
 

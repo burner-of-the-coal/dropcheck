@@ -16,6 +16,7 @@ from scipy.signal.windows import hann
 from dropcheck.core.beatgrid import (
     HARMONIC_GUARD_POWER_RATIO,
     detect_kick_beat_offset,
+    estimate_beat_f0_hz,
     estimate_f0_hz,
     estimate_rolling16_f0_hz,
     hz_to_note,
@@ -208,6 +209,14 @@ def handoff_phase_deg(
     return 180.0 if deg <= -180.0 + 1e-9 else float(deg)
 
 
+def _round_signed_deg(deg: float, ndigits: int) -> float:
+    """Round signed phase angle into `(-180.0, 180.0]`, normalizing `-180.0` to `+180.0` and `-0.0` to `+0.0`."""
+    val = round(float(deg), ndigits)
+    if val <= -180.0:
+        return 180.0
+    return 0.0 if val == 0.0 else val
+
+
 @dataclass(frozen=True)
 class PhaseDiagnostic:
     bpm: float
@@ -278,7 +287,12 @@ def analyze_kb_phase(
             or 49.0
         )
     else:
-        primary_f0 = estimate_f0_hz(bm, sr=sr) or estimate_f0_hz(km, sr=sr) or 49.0
+        primary_f0 = (
+            estimate_beat_f0_hz(bm, bpm=bpm, beat_offset=k0, sr=sr, handoff_frac=eff_frac)
+            or estimate_f0_hz(bm, sr=sr)
+            or estimate_f0_hz(km, sr=sr)
+            or 49.0
+        )
 
     n_beats = int((n - k0) / spb)
     ho_n = int(round(0.080 * sr))
@@ -310,8 +324,11 @@ def analyze_kb_phase(
             if style_name == "rolling_16th":
                 est = estimate_rolling16_f0_hz(bm[beat_start:b_next], bpm=bpm, beat_offset=0, sr=sr)
             else:
-                # Inspect the bass-only second half of this beat to detect pitch shifts cleanly
-                est = estimate_f0_hz(bm[b_mid:b_next], sr=sr)
+                # Inspect the settled intra-beat bass segment cleanly (comb- & H2-jump immune)
+                est = (
+                    estimate_beat_f0_hz(bm[beat_start:b_next], bpm=bpm, beat_offset=0, sr=sr, handoff_frac=eff_frac)
+                    or estimate_f0_hz(bm[b_mid:b_next], sr=sr)
+                )
             if est is not None:
                 semis = abs(12.0 * math.log2(est / primary_f0))
                 if semis > 0.40:
@@ -352,7 +369,8 @@ def analyze_kb_phase(
 
     if phases:
         rads = np.radians(np.asarray(phases, dtype=np.float64))
-        circ_signed = math.degrees(math.atan2(float(np.sum(np.sin(rads))), float(np.sum(np.cos(rads)))))
+        circ_signed_raw = math.degrees(math.atan2(float(np.sum(np.sin(rads))), float(np.sum(np.cos(rads)))))
+        circ_signed = _round_signed_deg(circ_signed_raw, 3)
         ph_max = float(np.max(np.abs(phases)))
     else:
         circ_signed = 0.0
@@ -362,11 +380,12 @@ def analyze_kb_phase(
     per_note_summary: dict[str, dict[str, float | int]] = {}
     for nk, angs in sorted(per_note_angles.items()):
         rr = np.radians(np.asarray(angs, dtype=np.float64))
-        cm = math.degrees(math.atan2(float(np.sum(np.sin(rr))), float(np.sum(np.cos(rr)))))
+        cm_raw = math.degrees(math.atan2(float(np.sum(np.sin(rr))), float(np.sum(np.cos(rr)))))
+        cm = _round_signed_deg(cm_raw, 2)
         per_note_summary[nk] = {
             "beats": len(angs),
             "phase_deg": round(abs(cm), 2),
-            "phase_signed_deg": round(cm, 2),
+            "phase_signed_deg": cm,
             "cancel_80ms_db": round(float(np.median(per_note_cancels[nk])), 2),
         }
 
@@ -391,7 +410,7 @@ def analyze_kb_phase(
         primary_note=hz_to_note(primary_f0),
         beats_analyzed=len(phases),
         handoff_phase_deg=round(abs_ph, 3),
-        handoff_phase_signed_deg=round(circ_signed, 3),
+        handoff_phase_signed_deg=circ_signed,
         handoff_phase_max_deg=round(ph_max, 3),
         handoff_cancel_80ms_db=round(ho_cancel, 3),
         kb_cancel_full_db=round(float(kb_cancel_full), 3),

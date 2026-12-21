@@ -21,7 +21,8 @@ Add `--studio-url http://127.0.0.1:8765` to `watch` to also push bounces into a 
   - Pre-master: any file name containing `premaster`, `pre_master` or `pre-master`.
   - Master: the file name is exactly `master`, `00_master`, `mixdown`, `full_mix`, `final_master` or `final`, **or** splitting the name on `-`, `_` and spaces yields the word `master` or `mixdown` (`Song v3 master.wav` matches; `Song Main.wav` and `mastering_bus.wav` do not).
   - **First match wins, in alphabetical order.** Never put the word `master` or `mixdown` in a stem's file name (for example `Master Bus FX.wav`), or that stem is taken as the master.
-- Use a **new subfolder per iteration** (`v01/`, `v02/`, …) so each bounce is one snapshot.
+- **Overwriting `master.wav` in place works for Blind A/B too**: each ingested master snapshot caches its own 24-bit active-drop WAV clip inside the workspace (`<workspace>/clips/<snap_id>.wav`) and fingerprints the source file (`mtime` + size). When you overwrite `master.wav` with v2 or v3, snapshot summary/API metadata flags earlier snapshots as `master_stale: true` while keeping their cached active-drop clips Blind-A/B comparable in Studio (v1 vs v2 vs v3, not v3 vs v3).
+- For **stem exports**, still use a **new subfolder per iteration** (`v01/`, `v02/`, …) so each bounce is one self-contained snapshot.
 - Half-written files are held until stable (`--debounce`, default 2 s). `.tmp`, `.part`, `.reapeaks`, `.asd`, `.pk` and similar sidecars are ignored.
 
 ## Ableton Live
@@ -53,6 +54,19 @@ Add `--studio-url http://127.0.0.1:8765` to `watch` to also push bounces into a 
 1. `File ▸ Export Audio…`, and in the *Tracks* section tick **Project Master** (for stems tick the individual tracks instead).
 2. Pick WAV and 24-bit in the export profile, and point the export at `~/Bounces/mytrack/` (stems: a fresh `v02/` folder).
 3. Click **Ok**. Next to stems, make sure the master file's name contains the word `master` (rename it afterwards if needed).
+
+## Local real-audio regression gate (`.dropcheck_door/`)
+
+When you want to regression-check `dropcheck` against your own real DAW bounces/stems locally (without ever committing copyrighted audio to git), drop master audio files (WAV/FLAC/MP3/AIFF) and/or stem subfolders into the gitignored `.dropcheck_door/` folder and run `scripts/door_check.py`:
+
+```bash
+uv run python scripts/door_check.py freeze              # analyze all cases & write .dropcheck_door/.goldens/*.json
+uv run python scripts/door_check.py check               # (default) re-run & fail loudly on drift/flips
+uv run python scripts/door_check.py --dir path/to/door --json -   # custom folder + pure JSON on stdout
+```
+
+- Fails loudly (exit `1`) on `> 0.5°` circular phase drift (`±180°` wraparound-safe), `> 0.5 Hz` / note pitch drift (`primary_f0_hz`, `primary_note`), `> 0.5 BPM` drift, `beats_analyzed` drift, `> 0.2 dB` loudness (`lufs`, `true_peak_db`, `lra`, `plr_db`, `drop_telemetry.lufs`), `ho80` (`handoff_cancel_80ms_db`, `kb_cancel_full_db`), sub-stereo (`side_to_mid_db`, `mono_loss_db`, plus `> 0.02` `corr`), or drop-telemetry (`k0_over_b23_db`, `k_full_mid_db`, `k_low_mid_db`, `hi_minus_low_db`) drift, **any** severity/status/QC-gate/seam-count flip or added/removed finding, profile/codec/file-list mismatch, or missing/orphaned/corrupt goldens.
+- Missing or empty `.dropcheck_door/` exits `2` with setup instructions (never silently passes). Optional flags: `--freeze` (alias for `freeze`), `--profile club|distrokid`, `--codecs` (requires `--profile distrokid`), `--phase-tol`, `--db-tol`.
 
 ## Troubleshooting
 

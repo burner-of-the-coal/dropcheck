@@ -22,7 +22,13 @@ from typing import Any
 
 from dropcheck.core.io import require_ffmpeg
 from dropcheck.core.master_qc import STREAMING_CODECS
-from dropcheck.core.workspace import DEFAULT_WORKSPACE_DIR
+from dropcheck.core.workspace import (
+    DEFAULT_WORKSPACE_DIR,
+    INDEX_VERSION,
+    is_incompatible_index_version,
+    validate_index_payload,
+    validate_legacy_payload,
+)
 
 PASS = "PASS"
 WARN = "WARN"
@@ -43,8 +49,18 @@ _FFMPEG_VERSION = re.compile(r"version\s+(\S+)")
 
 _QUARANTINE_NOTE = (
     "doctor did not modify it. The next dropcheck command that opens this workspace will quarantine it as "
-    "snapshots.corrupt-*.json (WorkspaceStore treats any unreadable or non-object snapshots.json as corrupt); "
-    "back it up first if you need it."
+    "index.corrupt-*.json or snapshots.corrupt-*.json (WorkspaceStore treats any unreadable or invalid "
+    "workspace index/snapshots file as corrupt); back it up first if you need it."
+)
+
+_SNAPSHOT_FILES_NOTE = (
+    "doctor did not modify the workspace. Restore the missing/corrupt file(s) under snapshots/ from backup, "
+    "or remove the broken snapshot entry before continuing."
+)
+
+_NEWER_VERSION_NOTE = (
+    "doctor did not modify the workspace. Upgrade dropcheck to open this newer workspace version "
+    "(WorkspaceStore will NOT quarantine a newer-version index.json)."
 )
 
 
@@ -248,12 +264,98 @@ def check_workspace_dir(ws: Path) -> CheckResult:
         return _res("workspace", FAIL, f"cannot inspect {ws}: {exc}", "Choose another --workspace.")
 
 
+def _validate_indexed_snapshot_files(ws: Path, order: list[str]) -> list[str]:
+    """Read-only check of every `<ws>/snapshots/<id>.json` referenced by `index.json`."""
+    snaps_dir = ws / "snapshots"
+    issues: list[str] = []
+    for sid in order:
+        sp = snaps_dir / f"{sid}.json"
+        try:
+            if not (sp.exists() or sp.is_symlink()):
+                issues.append(f"{sid}: missing {sp.name}")
+                continue
+            if not sp.is_file():
+                issues.append(f"{sid}: {sp.name} is not a regular file")
+                continue
+            snap_raw = json.loads(sp.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            issues.append(f"{sid}: corrupt JSON ({exc.msg})")
+            continue
+        except UnicodeDecodeError as exc:
+            issues.append(f"{sid}: invalid UTF-8 ({exc.reason})")
+            continue
+        except OSError as exc:
+            issues.append(f"{sid}: unreadable ({exc})")
+            continue
+        if not isinstance(snap_raw, dict):
+            issues.append(f"{sid}: expected JSON object, found {type(snap_raw).__name__}")
+    return issues
+
+
 def check_workspace_state(ws: Path) -> CheckResult:
-    """Validate snapshots.json without touching it (WorkspaceStore would quarantine a corrupt file)."""
+    """Validate indexed (`index.json` + `snapshots/<id>.json`) or legacy `snapshots.json` read-only.
+
+    Never creates, migrates, or quarantines any file in `ws`.
+    """
+    index_file = ws / "index.json"
     snap = ws / "snapshots.json"
     try:
-        if not snap.exists():
-            return _res("workspace_state", PASS, "no snapshots.json yet (empty workspace)")
+        has_index = index_file.exists() or index_file.is_symlink()
+    except OSError as exc:
+        return _res("workspace_state", FAIL, f"cannot inspect {index_file}: {exc}", _QUARANTINE_NOTE)
+
+    if has_index:
+        try:
+            if not index_file.is_file():
+                return _res("workspace_state", FAIL, f"{index_file} is not a regular file", _QUARANTINE_NOTE)
+            raw = json.loads(index_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return _res("workspace_state", FAIL, f"{index_file} is corrupt JSON: {exc}", _QUARANTINE_NOTE)
+        except UnicodeDecodeError as exc:
+            return _res("workspace_state", FAIL, f"{index_file} is not valid UTF-8 text: {exc}", _QUARANTINE_NOTE)
+        except OSError as exc:
+            return _res("workspace_state", FAIL, f"{index_file} is unreadable: {exc}", _QUARANTINE_NOTE)
+        newer_ver = is_incompatible_index_version(raw)
+        if newer_ver is not None:
+            return _res(
+                "workspace_state",
+                FAIL,
+                f"{index_file} uses newer schema version {newer_ver} (this dropcheck supports version {INDEX_VERSION})",
+                _NEWER_VERSION_NOTE,
+            )
+        err = validate_index_payload(raw)
+        if err is not None:
+            return _res("workspace_state", FAIL, f"{index_file} is corrupt: {err}", _QUARANTINE_NOTE)
+        issues = _validate_indexed_snapshot_files(ws, raw["order"])
+        if issues:
+            preview = "; ".join(issues[:3])
+            extra = f" (+{len(issues) - 3} more)" if len(issues) > 3 else ""
+            return _res(
+                "workspace_state",
+                FAIL,
+                f"index.json references {len(issues)} missing/corrupt snapshot file(s): {preview}{extra}",
+                _SNAPSHOT_FILES_NOTE,
+            )
+        try:
+            has_legacy_also = snap.exists() or snap.is_symlink()
+        except OSError:
+            has_legacy_also = False
+        if has_legacy_also:
+            return _res(
+                "workspace_state",
+                WARN,
+                f"index.json readable ({len(raw['order'])} snapshot(s)), but legacy snapshots.json is still present",
+                "Workspace uses index.json; back up and remove leftover snapshots.json to avoid confusion.",
+            )
+        return _res("workspace_state", PASS, f"index.json readable ({len(raw['order'])} snapshot(s))")
+
+    try:
+        has_legacy = snap.exists() or snap.is_symlink()
+    except OSError as exc:
+        return _res("workspace_state", FAIL, f"cannot inspect {snap}: {exc}", _QUARANTINE_NOTE)
+    try:
+        if not has_legacy:
+            return _res("workspace_state", PASS, "no workspace index yet (empty workspace)")
         if not snap.is_file():
             return _res("workspace_state", FAIL, f"{snap} is not a regular file", _QUARANTINE_NOTE)
         raw = json.loads(snap.read_text(encoding="utf-8"))
@@ -263,14 +365,14 @@ def check_workspace_state(ws: Path) -> CheckResult:
         return _res("workspace_state", FAIL, f"{snap} is not valid UTF-8 text: {exc}", _QUARANTINE_NOTE)
     except OSError as exc:
         return _res("workspace_state", FAIL, f"{snap} is unreadable: {exc}", _QUARANTINE_NOTE)
-    if not isinstance(raw, dict):
-        return _res(
-            "workspace_state",
-            FAIL,
-            f"{snap} is corrupt: expected a JSON object, found {type(raw).__name__}",
-            _QUARANTINE_NOTE,
-        )
-    return _res("workspace_state", PASS, f"snapshots.json readable ({len(raw)} snapshot(s))")
+    err = validate_legacy_payload(raw)
+    if err is not None:
+        return _res("workspace_state", FAIL, f"{snap} is corrupt: {err}", _QUARANTINE_NOTE)
+    return _res(
+        "workspace_state",
+        PASS,
+        f"legacy snapshots.json readable (will auto-migrate on next open) ({len(raw)} snapshot(s))",
+    )
 
 
 # --------------------------------------------------------------------------- port

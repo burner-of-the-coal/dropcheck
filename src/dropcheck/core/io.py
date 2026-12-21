@@ -24,6 +24,7 @@ _PCM24_MAX = 8388607.0
 _RE_I = re.compile(r"^\s*I:\s*(-?\d+(?:\.\d+)?|-[iI]nf)\s*LUFS", re.M)
 _RE_LRA = re.compile(r"^\s*LRA:\s*(-?\d+(?:\.\d+)?)\s+LU", re.M)
 _RE_TP = re.compile(r"^\s*Peak:\s*(-?\d+(?:\.\d+)?|-[iI]nf)\s*dB(?:FS|TP)", re.M)
+_RE_FFMPEG_AUDIO_SR = re.compile(r"^\s*Stream\s+#\d+:\d+[^:\n]*:\s*Audio:[^\n]*?,\s*(\d+)\s*Hz", re.M)
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,116 @@ def probe_duration_s(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
     return float(proc.stdout.strip())
 
 
+def probe_sample_rate(
+    path: str | Path,
+    ffprobe_bin: str = "ffprobe",
+    ffmpeg_bin: str = "ffmpeg",
+) -> int | None:
+    """Return native sample rate in Hz (PCM WAV header -> ffprobe if present -> ffmpeg stderr fallback)."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Audio file not found: {p}")
+    if p.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(p), "rb") as wf:
+                sr = int(wf.getframerate())
+                if sr > 0:
+                    return sr
+        except (wave.Error, EOFError, OSError):
+            pass
+    ffprobe_exe = shutil.which(ffprobe_bin)
+    if ffprobe_exe:
+        cmd = [
+            ffprobe_exe, "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=sample_rate",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(p),
+        ]
+        proc = run_subprocess(cmd, text=True, check=False)
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if line.isdigit() and int(line) > 0:
+                    return int(line)
+    # Fallback via ffmpeg (works in imageio-ffmpeg-only installs where ffprobe is absent)
+    ffmpeg_exe = require_ffmpeg(ffmpeg_bin)
+    proc_ff = run_subprocess([ffmpeg_exe, "-hide_banner", "-i", str(p)], text=True, check=False)
+    if proc_ff.stderr:
+        m = _RE_FFMPEG_AUDIO_SR.search(proc_ff.stderr)
+        if m:
+            sr = int(m.group(1))
+            if sr > 0:
+                return sr
+    return None
+
+
+def count_native_clipped_samples(
+    path: str | Path,
+    threshold: float = 0.9999,
+    ffmpeg_bin: str = "ffmpeg",
+    cancel_token: CancelToken | None = None,
+) -> int:
+    """Count full-scale clipped samples (`|x| >= threshold`) at the file's native sample rate without resampling."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Audio file not found: {p}")
+    exe = require_ffmpeg(ffmpeg_bin)
+    tok = cancel_token or get_active_cancel_token()
+    if tok is not None:
+        tok.check()
+    cmd = [
+        exe, "-v", "error", "-i", str(p),
+        "-vn", "-sn", "-dn",
+        "-f", "f64le", "-acodec", "pcm_f64le", "pipe:1",
+    ]
+    clipped = 0
+    rem = b""
+    stderr_bytes = b""
+    with tempfile.TemporaryFile() as stderr_fh:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_fh)
+        try:
+            if tok is not None:
+                tok.track(proc)
+            assert proc.stdout is not None
+            while True:
+                if tok is not None:
+                    tok.check()
+                chunk = proc.stdout.read(262144)
+                if not chunk:
+                    break
+                buf = rem + chunk
+                usable = (len(buf) // 8) * 8
+                if usable:
+                    arr = np.frombuffer(buf[:usable], dtype="<f8")
+                    clipped += int(np.sum(np.abs(arr) >= float(threshold)))
+                rem = buf[usable:]
+            proc.wait()
+            stderr_fh.seek(0)
+            stderr_bytes = stderr_fh.read()
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            if tok is not None:
+                tok.untrack(proc)
+    if tok is not None:
+        tok.check()
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=b"", stderr=stderr_bytes)
+    return clipped
+
+
 def write_pcm24_wav(path: str | Path, x: np.ndarray, sr: int = DEFAULT_SR) -> None:
     """Write 24-bit PCM stereo/mono WAV directly via stdlib wave (zero external encoder deps)."""
     p = Path(path)
@@ -209,9 +320,10 @@ def ebur128(
         return _parse_ebur128(proc.stderr)
     if sr is None:
         raise ValueError("sr is required when source is an ndarray")
-    with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
-        write_pcm24_wav(tmp.name, source, sr=int(sr))
-        cmd = [exe, "-nostats", "-i", tmp.name, "-vn", "-filter_complex", "ebur128=peak=true", "-f", "null", "-"]
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td) / "ebur128_in.wav"
+        write_pcm24_wav(tmp_path, source, sr=int(sr))
+        cmd = [exe, "-nostats", "-i", str(tmp_path), "-vn", "-filter_complex", "ebur128=peak=true", "-f", "null", "-"]
         proc = run_subprocess(cmd, text=True, check=True)
         return _parse_ebur128(proc.stderr)
 

@@ -293,19 +293,73 @@ def audit(
     if saved_entry is not None:
         ws_path = (workspace.expanduser() if workspace else DEFAULT_WORKSPACE_DIR)
         console.print(
-            f"[bold green]Saved workspace snapshot:[/bold green] {saved_entry['label']} "
-            f"([dim]{saved_entry['id']} → {ws_path}[/dim])"
+            f"[bold green]Saved workspace snapshot:[/bold green] {escape(str(saved_entry['label']))} "
+            f"([dim]{escape(str(saved_entry['id']))} → {escape(str(ws_path))}[/dim])"
         )
+        if saved_entry.get("cached_clip_error"):
+            console.print(
+                f"[bold yellow]Warning:[/bold yellow] Active-drop clip caching failed "
+                f"({escape(str(saved_entry['cached_clip_error']))})"
+            )
+        if saved_entry.get("prev_diff_error"):
+            console.print(
+                f"[bold yellow]Warning:[/bold yellow] {escape(str(saved_entry['prev_diff_error']))}"
+            )
         if saved_entry.get("diff_vs_prev"):
             d_prev = saved_entry["diff_vs_prev"]
             _render_diff_table(
                 d_prev,
                 title=(
-                    f"Auto-Diff: {saved_entry.get('prev_label')} → {saved_entry['label']} "
+                    f"Auto-Diff: {escape(str(saved_entry.get('prev_label')))} → {escape(str(saved_entry['label']))} "
                     f"(Improved: {d_prev['n_improved']}, Regressed: {d_prev['n_regressed']})"
                 ),
             )
     _emit_json(report, json_out)
+
+
+def _render_watch_event(kind: str, payload: dict) -> None:
+    if kind == "detected":
+        console.print(
+            f"[cyan]→ Stabilized {escape(str(payload['kind']))}:[/cyan] "
+            f"[bold]{escape(str(payload['label']))}[/bold] — running audit..."
+        )
+    elif kind == "ingested":
+        rep = payload.get("report") or {}
+        ebu = rep.get("master_ebur128") or {}
+        ph = rep.get("phase") or {}
+        parts = [
+            f"[bold green]✓ Ingested {escape(str(payload['snapshot_label']))}[/bold green] "
+            f"([dim]{escape(str(payload['snapshot_id']))}[/dim])"
+        ]
+        if ebu.get("lufs") is not None:
+            parts.append(f"{ebu['lufs']:.2f} LUFS / {ebu.get('true_peak_db', 0.0):+.2f} dBTP")
+        if ph.get("handoff_phase_deg") is not None:
+            parts.append(f"K+B {ph['handoff_phase_signed_deg']:+.1f}° ({ph['status']})")
+        console.print("  |  ".join(parts))
+        summ = payload.get("summary") or {}
+        if summ.get("cached_clip_error"):
+            console.print(
+                f"[bold yellow]Warning:[/bold yellow] Active-drop clip caching failed "
+                f"({escape(str(summ['cached_clip_error']))})"
+            )
+        if summ.get("prev_diff_error"):
+            console.print(
+                f"[bold yellow]Warning:[/bold yellow] {escape(str(summ['prev_diff_error']))}"
+            )
+        d_prev = payload.get("diff_vs_prev")
+        if isinstance(d_prev, dict):
+            _render_diff_table(
+                d_prev,
+                title=(
+                    f"Bounce Diff: {escape(str(payload.get('prev_label')))} → {escape(str(payload['snapshot_label']))} "
+                    f"(Improved: {d_prev['n_improved']}, Regressed: {d_prev['n_regressed']})"
+                ),
+            )
+    elif kind == "error":
+        console.print(
+            f"[bold red]✕ Failed ingesting {escape(str(payload.get('label')))}:[/bold red] "
+            f"{escape(str(payload.get('error')))}"
+        )
 
 
 @app.command()
@@ -335,38 +389,17 @@ def watch(
         raise typer.Exit(code=2)
 
     ws_dir = workspace.expanduser() if workspace else DEFAULT_WORKSPACE_DIR
-    dest_line = f"Studio API: [cyan]{studio_url}[/cyan]" if studio_url else f"Workspace: [cyan]{ws_dir}[/cyan]"
+    dest_line = (
+        f"Studio API: [cyan]{escape(str(studio_url))}[/cyan]"
+        if studio_url
+        else f"Workspace: [cyan]{escape(str(ws_dir))}[/cyan]"
+    )
     console.print(Panel(
-        f"Watching [bold cyan]{watch_dir.resolve()}[/bold cyan] (debounce {debounce:.1f}s · poll {poll_interval:.2f}s)\n"
+        f"Watching [bold cyan]{escape(str(watch_dir.resolve()))}[/bold cyan] (debounce {debounce:.1f}s · poll {poll_interval:.2f}s)\n"
         f"{dest_line}\n"
         "[dim]Drop any DAW master bounce or stem subfolder here — half-written WAVs are held until stable. Ctrl+C to stop.[/dim]",
         title="dropcheck Bounce Watch",
     ))
-
-    def _on_event(kind: str, payload: dict) -> None:
-        if kind == "detected":
-            console.print(f"[cyan]→ Stabilized {payload['kind']}:[/cyan] [bold]{payload['label']}[/bold] — running audit...")
-        elif kind == "ingested":
-            rep = payload.get("report") or {}
-            ebu = rep.get("master_ebur128") or {}
-            ph = rep.get("phase") or {}
-            parts = [f"[bold green]✓ Ingested {payload['snapshot_label']}[/bold green] ([dim]{payload['snapshot_id']}[/dim])"]
-            if ebu.get("lufs") is not None:
-                parts.append(f"{ebu['lufs']:.2f} LUFS / {ebu.get('true_peak_db', 0.0):+.2f} dBTP")
-            if ph.get("handoff_phase_deg") is not None:
-                parts.append(f"K+B {ph['handoff_phase_signed_deg']:+.1f}° ({ph['status']})")
-            console.print("  |  ".join(parts))
-            d_prev = payload.get("diff_vs_prev")
-            if isinstance(d_prev, dict):
-                _render_diff_table(
-                    d_prev,
-                    title=(
-                        f"Bounce Diff: {payload.get('prev_label')} → {payload['snapshot_label']} "
-                        f"(Improved: {d_prev['n_improved']}, Regressed: {d_prev['n_regressed']})"
-                    ),
-                )
-        elif kind == "error":
-            console.print(f"[bold red]✕ Failed ingesting {payload.get('label')}:[/bold red] {payload.get('error')}")
 
     try:
         watch_folder(
@@ -383,10 +416,10 @@ def watch(
             drop_bars=drop_bars,
             refs_dir=refs,
             profile=profile,
-            on_event=_on_event,
+            on_event=_render_watch_event,
         )
     except ValueError as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=2) from exc
     except KeyboardInterrupt:
         console.print("\n[dim]Stopped watching.[/dim]")

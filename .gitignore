@@ -17,3 +17,5 @@ build/
 *.opus
 out/
 scratch/
+.dropcheck_door/
+

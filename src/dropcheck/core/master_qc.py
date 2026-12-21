@@ -15,9 +15,11 @@ from dropcheck.core.beatgrid import bar_sample
 from dropcheck.core.cancel import CancelToken, bind_cancel_token, get_active_cancel_token
 from dropcheck.core.io import (
     DEFAULT_SR,
+    count_native_clipped_samples,
     ebur128,
     ensure_stereo,
     load_audio,
+    probe_sample_rate,
     require_ffmpeg,
     run_subprocess,
     to_mono,
@@ -679,7 +681,12 @@ def check_release_readiness(
 
     n = len(audio)
     dur_s = round(n / float(sr), 2)
-    clipped_samples = int(np.sum(np.abs(audio) >= 0.9999))
+    native_sr = probe_sample_rate(p)
+    if native_sr is not None and native_sr == sr:
+        clipped_samples = int(np.sum(np.abs(audio) >= 0.9999))
+    else:
+        # Avoid resampling attenuation hiding single-sample clips in 44.1 / 88.2 / 96 kHz sources
+        clipped_samples = count_native_clipped_samples(p)
     sub_st_150 = stereo_sub(audio, sr=sr, band=(20.0, 150.0)) if n >= 64 else {"corr": None, "side_to_mid_db": None, "mono_loss_db": None}
     sub_st_100 = stereo_sub(audio, sr=sr, band=(20.0, 100.0)) if n >= 64 else {"corr": None, "side_to_mid_db": None, "mono_loss_db": None}
 
